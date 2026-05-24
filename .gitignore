@@ -1,0 +1,31 @@
+# Node
+node_modules/
+
+# dotenv files
+.env
+*.env
+
+# Keys and certs
+*.key
+*.pem
+*.crt
+
+# Secrets and local config
+secret*
+secrets/
+.env.local
+config/local.json
+
+# Local-only doc drafts (off-remote)
+/docs-local/
+
+# Next.js build output (in case someone runs from root)
+.next/
+
+# Vercel
+.vercel
+
+# IDEs and OS
+.vscode/
+.DS_Store
+Thumbs.db
