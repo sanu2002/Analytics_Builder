@@ -22,6 +22,8 @@ export async function GET(
   const params_ = job.analysis.parameters.filter((p) => selectedIds.has(p.id));
   const contracts = job.contractAbis ?? [];
 
-  const values = await evaluateParameters(params_, contracts);
+  const values = await evaluateParameters(params_, contracts, {
+    archetype: job.analysis.archetype,
+  });
   return NextResponse.json({ values });
 }

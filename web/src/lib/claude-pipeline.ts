@@ -317,8 +317,9 @@ const TIER_BALANCED_DEEP: TierConfig = {
   model: "claude-sonnet-4-6",
   thinkingEnabled: true,
   // adaptive thinking shares this budget with output — large protocols need
-  // headroom for both. 12K was too low and caused mid-JSON truncation on Aave-class bundles.
-  maxTokens: 24000,
+  // headroom for both. Matches TIER_DEEP so Sonnet's output ceiling is the
+  // same as Opus's when both are running with adaptive thinking.
+  maxTokens: 32000,
   effort: "high",
 };
 

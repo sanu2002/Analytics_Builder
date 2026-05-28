@@ -153,20 +153,51 @@ If no ABI is found, the entry is kept with an empty `abi: []` — the evaluator 
 
 ## Evaluator
 
-[`evaluator.ts`](../web/src/lib/evaluator.ts) takes the selected `Parameter[]` and the per-contract `AbiEntry[]` and returns `EvaluatedValue[]`.
+[`evaluator.ts`](../web/src/lib/evaluator.ts) takes the selected `Parameter[]`, the per-contract `AbiEntry[]`, and the analysis `archetype`, and returns `EvaluatedValue[]`.
 
-Resolution order for each parameter:
+### Archetype fast-path (lending → Aave V3)
+
+When the archetype contains `lending` AND any contract address matches a canonical Aave V3 mainnet deployment (see [`known-abis/aave-v3.ts`](../web/src/lib/known-abis/aave-v3.ts)), the evaluator pre-loads a single **`AaveV3Snapshot`** via [`lending-evaluator.ts`](../web/src/lib/lending-evaluator.ts) and resolves every parameter against it. This replaces the narrow zero-arg-only call path with real **multicall3** batched reads.
+
+Snapshot pipeline ([`lending-evaluator.ts:loadAaveV3Snapshot`](../web/src/lib/lending-evaluator.ts)):
+
+1. **Enumerate reserves** — `Pool.getReservesList()` → `address[]` (~15 assets on mainnet).
+2. **Multicall3 batch** — for each asset, fetch in one round-trip:
+   - `PoolDataProvider.getReserveData(asset)` (unbacked, accrued-to-treasury, totalAToken, totalVariableDebt, liquidityRate, variableBorrowRate, indices, last-update)
+   - `PoolDataProvider.getReserveConfigurationData(asset)` (LTV, liquidation threshold/bonus, reserve factor, flags)
+   - `PoolDataProvider.getReserveCaps(asset)` (supplyCap, borrowCap)
+   - `PoolDataProvider.getLiquidationProtocolFee(asset)`
+   - `IERC20(asset).symbol()` + `decimals()`
+   - `AaveOracle.getAssetPrice(asset)` (USD with 8 decimals)
+3. **Aggregate** — TVL = Σ `totalAToken * priceUsd / 10^decimals`; total variable debt likewise; utilization = totalDebt / TVL; weighted APYs use USD-supplied / USD-borrowed as weights.
+4. **In-process cache** — snapshot is held for 30s to absorb dashboard re-renders without re-hitting the RPC.
+
+### Parameter resolution
+
+For each `Parameter`, in order:
+
 1. `needs_indexing === true` → return `unsupported` with `"needs indexer"`.
-2. Find the contract by name (matched against `param.source`) or by `0x…` address embedded in the source string. No match → `unsupported`.
-3. Look up the RPC URL for that contract's chain via [`rpc.ts`](../web/src/lib/rpc.ts). No RPC → `unsupported`.
-4. Pattern match `param.source`:
-   - `chain id|deployment chain|chain metadata` → metadata response, no RPC call.
-   - `eth_getBalance|getBalance` → `provider.getBalance(address)`.
-   - `eth_getCode|bytecode|keccak` → `provider.getCode(address)` + `keccak256()`.
-   - `(\w+)\s*\(\s*\)` with the function in the ABI and zero inputs → `ethers.Contract.<fn>()`.
+2. **Lending fast-path:** if a snapshot is loaded, run `resolveLendingParam(param, snapshot)`. This regex-matches `param.source` / `param.name` / `param.id` against a table of resolvers (TVL, total borrows, utilization, supply APY, borrow APY, reserve deficit, accrued treasury, reserve factor, LTV, liquidation threshold/bonus/protocol-fee, supply/borrow cap utilization, oracle price, feed timestamp). Match → real number formatted in USD / %.
+3. **Generic path:** find the contract by name or address in `param.source`, look up its RPC, then pattern-match for `chain id` metadata, `eth_getBalance`, `eth_getCode`/keccak, or `fn()` with the function in the ABI and zero inputs.
+4. **Bundled ABI fallback:** if the user's `contractAbis` entry has an empty ABI but the address is a known canonical (Aave V3 mainnet), use the bundled ABI from `known-abis/aave-v3.ts`.
 5. Anything else → `unsupported` with `"source pattern not recognized"`.
 
-This is intentionally narrow. Function arguments, aggregations across calls, and event-derived metrics return `—` and are flagged for an indexer (see `open_questions` in the Claude response).
+Function arguments still aren't handled in the generic path — for non-Aave-V3 lending markets or other archetypes, parameters that need arguments will return `—` until either (a) Claude is asked to emit an explicit `args` field or (b) we add archetype fast-paths for that protocol family.
+
+## Known protocols
+
+[`web/src/lib/known-abis/aave-v3.ts`](../web/src/lib/known-abis/aave-v3.ts) ships:
+
+- **Canonical mainnet addresses** for `Pool`, `PoolAddressesProvider`, `PoolDataProvider`, `AaveOracle`, `ACLManager`.
+- **Minimal ABIs** — only the function fragments the evaluator calls (no full struct unpacking, no zero-volume getters).
+- **`aaveRoleForAddress(addr)`** — returns the role (`Pool` / `PoolDataProvider` / …) for a canonical address, or undefined.
+- **`knownAbiFor(addr)`** — returns the minimal ABI string array for the address (for use when the user uploaded source without compiled artifacts).
+
+Future archetype fast-paths (Uniswap V3, Compound V3, Morpho, Pendle) would live alongside as `known-abis/<protocol>.ts` + a matching `*-evaluator.ts`.
+
+## Multicall3
+
+[`web/src/lib/multicall.ts`](../web/src/lib/multicall.ts) wraps Multicall3 (`0xcA11bde05977b3631167028862bE2a173976CA11`) for batched read-only calls. Each `MulticallCall` carries its own `ethers.Interface`, target address, function name, and args. The helper encodes via `aggregate3` (per-call `allowFailure: true` by default) and decodes each return individually, returning a discriminated union `{ success: true, value } | { success: false, error }` — never throws on individual call reverts.
 
 ## RPC layer
 

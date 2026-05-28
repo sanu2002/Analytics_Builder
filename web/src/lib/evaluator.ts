@@ -2,6 +2,8 @@ import { ethers } from "ethers";
 import type { Parameter } from "./claude-pipeline";
 import { rpcFor } from "./rpc";
 import { chainName } from "./mock-job";
+import { aaveRoleForAddress, knownAbiFor } from "./known-abis/aave-v3";
+import { loadAaveV3Snapshot, resolveLendingParam, type AaveV3Snapshot } from "./lending-evaluator";
 
 export type EvaluatedValue = {
   paramId: string;
@@ -78,7 +80,8 @@ function formatValue(value: unknown, unit: Parameter["unit"]): string {
 
 async function evaluateOne(
   param: Parameter,
-  contracts: ContractEntry[]
+  contracts: ContractEntry[],
+  ctx: { aaveSnapshot?: AaveV3Snapshot; provider?: ethers.Provider }
 ): Promise<EvaluatedValue> {
   if (param.needs_indexing) {
     return {
@@ -87,6 +90,16 @@ async function evaluateOne(
       formatted: "needs indexer",
       source: "unsupported",
     };
+  }
+
+  // ─── Aave V3 lending fast-path ─────────────────────────────────────────
+  // If the analysis is lending AND we recognise an Aave V3 canonical address,
+  // resolve against the pre-loaded snapshot instead of going through the
+  // narrow zero-arg-function evaluator (which can't handle parameters that
+  // need an `asset` argument).
+  if (ctx.aaveSnapshot) {
+    const resolved = resolveLendingParam(param, ctx.aaveSnapshot);
+    if (resolved) return resolved;
   }
 
   const contract = findContract(contracts, param.source);
@@ -111,7 +124,18 @@ async function evaluateOne(
     };
   }
 
-  const provider = new ethers.JsonRpcProvider(rpcUrl);
+  // Reuse the shared provider when we have one — keeps the RPC connection warm.
+  const provider = ctx.provider ?? new ethers.JsonRpcProvider(rpcUrl);
+
+  // If the user uploaded a source-only bundle (no ABIs) but pointed at a
+  // canonical address we recognise, use the bundled ABI.
+  const known = knownAbiFor(contract.address);
+  const effectiveAbi: unknown[] =
+    contract.abi.length > 0
+      ? contract.abi
+      : known
+        ? [...known]
+        : [];
 
   try {
     // Pattern: chain ID metadata
@@ -156,15 +180,15 @@ async function evaluateOne(
     }
 
     // Pattern: ContractName.fnName() — function call with no args
-    if (contract.abi.length > 0) {
+    if (effectiveAbi.length > 0) {
       const fnMatch = param.source.match(/(\w+)\s*\(\s*\)/);
       if (fnMatch) {
         const fnName = fnMatch[1];
-        const fn = findFunctionInAbi(contract.abi, fnName);
+        const fn = findFunctionInAbi(effectiveAbi, fnName);
         if (fn && fn.inputs.length === 0) {
           const c = new ethers.Contract(
             contract.address,
-            contract.abi as ethers.InterfaceAbi,
+            effectiveAbi as ethers.InterfaceAbi,
             provider
           );
           // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -197,9 +221,41 @@ async function evaluateOne(
   }
 }
 
+function detectAaveV3Mainnet(contracts: ContractEntry[]): boolean {
+  return contracts.some(
+    (c) => c.chainId === 1 && aaveRoleForAddress(c.address) !== undefined
+  );
+}
+
 export async function evaluateParameters(
   params: Parameter[],
-  contracts: ContractEntry[]
+  contracts: ContractEntry[],
+  opts: { archetype?: string } = {}
 ): Promise<EvaluatedValue[]> {
-  return Promise.all(params.map((p) => evaluateOne(p, contracts)));
+  const archetype = (opts.archetype ?? "").toLowerCase();
+  const isLending = archetype.includes("lending");
+  const isAaveV3 = detectAaveV3Mainnet(contracts);
+
+  // Pre-load the Aave V3 snapshot once per /values request when we detect
+  // the canonical mainnet deployment. resolveLendingParam looks the values
+  // up locally — no further RPC during per-param evaluation.
+  let aaveSnapshot: AaveV3Snapshot | undefined;
+  let sharedProvider: ethers.Provider | undefined;
+  if (isLending && isAaveV3) {
+    const rpcUrl = rpcFor(1);
+    if (rpcUrl) {
+      sharedProvider = new ethers.JsonRpcProvider(rpcUrl);
+      try {
+        aaveSnapshot = await loadAaveV3Snapshot(sharedProvider);
+      } catch (err) {
+        // Leave snapshot undefined — every param will hit the fallback path
+        // and surface the error individually rather than the request 500ing.
+        // eslint-disable-next-line no-console
+        console.warn("[evaluator] Aave V3 snapshot failed:", (err as Error).message);
+      }
+    }
+  }
+
+  const ctx = { aaveSnapshot, provider: sharedProvider };
+  return Promise.all(params.map((p) => evaluateOne(p, contracts, ctx)));
 }

@@ -86,10 +86,20 @@ The dashboard at `/dashboard/<id>`:
 
 ## Supported chains
 
-Mainnets: Ethereum, Optimism, BNB Chain, Gnosis, Polygon, zkSync Era, Mantle, Base, Arbitrum, Linea, Blast, Scroll.
-Testnets: Sepolia, Optimism Sepolia, Base Sepolia, Arbitrum Sepolia, Polygon Amoy.
+Ethereum mainnet only in this phase, while we stabilise the end-to-end live-data flow. Re-expansion to L2s + testnets is a later phase.
 
-See [`web/src/lib/chains.ts`](../web/src/lib/chains.ts) for IDs and [`web/src/lib/rpc.ts`](../web/src/lib/rpc.ts) for the public RPC endpoints.
+See [`web/src/lib/chains.ts`](../web/src/lib/chains.ts) for the active list and [`web/src/lib/rpc.ts`](../web/src/lib/rpc.ts) for the RPC endpoint. Adding a chain later means adding an entry to both files.
+
+## Aave V3 fast-path
+
+If you submit an Aave V3 deployment on Ethereum mainnet — recognised by the canonical addresses in [`web/src/lib/known-abis/aave-v3.ts`](../web/src/lib/known-abis/aave-v3.ts) — the dashboard renders **real numbers without you needing to upload compiled ABIs**:
+
+- The submit-time ZIP scan can show `0 ABIs` (you uploaded the source repo directly, not a Foundry/Hardhat build output). The evaluator falls back to bundled minimal ABIs for the canonical Pool / PoolDataProvider / AaveOracle addresses.
+- One [Multicall3](https://github.com/mds1/multicall) round-trip fetches per-reserve data for all assets the Pool has listed (~15 on mainnet).
+- Aggregates (TVL, total borrows, utilization, weighted supply/borrow APYs) are computed in USD using AaveOracle prices.
+- The snapshot is cached in-process for 30 seconds so repeated dashboard renders don't hammer the RPC.
+
+For other lending protocols (or other archetypes), the generic per-parameter evaluator still runs, but parameters that need function arguments will surface as `—` until a matching archetype fast-path is added to the codebase.
 
 ## Troubleshooting
 

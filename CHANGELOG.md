@@ -5,6 +5,12 @@ All notable changes to this project are documented here. The format is based on 
 ## [Unreleased]
 
 ### Added
+- **Live Aave V3 dashboard end-to-end on Ethereum mainnet** ([`lending-evaluator.ts`](web/src/lib/lending-evaluator.ts), [`known-abis/aave-v3.ts`](web/src/lib/known-abis/aave-v3.ts), [`multicall.ts`](web/src/lib/multicall.ts)).
+  - Bundled minimal ABIs for Aave V3 canonical mainnet addresses (Pool, PoolDataProvider, AaveOracle). Dashboard renders real numbers even when the submitted ZIP has zero compiled artifacts.
+  - Multicall3 helper for batched read-only RPC calls (`0xcA11bde05977b3631167028862bE2a173976CA11`).
+  - Lending archetype fast-path: one multicall fetches per-reserve data for every listed asset (~15 on mainnet); aggregates TVL, total variable debt, utilization, and TVL-weighted supply/borrow APYs in USD via AaveOracle prices.
+  - 30-second in-process snapshot cache so dashboard re-renders don't hammer the RPC.
+  - Parameter resolver matches Claude-emitted `source` / `name` / `id` strings against the snapshot for: TVL, total borrows, utilization, supply/borrow APY, reserve deficit, accrued-to-treasury, reserve factor, LTV, liquidation threshold/bonus/protocol fee, supply/borrow cap utilization, asset oracle price, Chainlink feed timestamp.
 - **Tiered Claude pipeline with quality-gated retry and SHA-256 dedup cache** ([`claude-pipeline.ts`](web/src/lib/claude-pipeline.ts), [`analysis-cache.ts`](web/src/lib/analysis-cache.ts)).
   - Routes by source size: Haiku 4.5 (≤ 25 KB), Sonnet 4.6 (25 KB – 320 KB, no thinking), Sonnet 4.6 + adaptive thinking (> 320 KB).
   - Quality gate validates `confidence ≥ 0.7`, archetype-specific parameter count minimums, and ≥ 50% parameters with a clear source. On failure, **auto-retries on Opus 4.7 with adaptive thinking** — no quality regression vs. the previous Opus-only setup on cases that need Opus.
@@ -31,6 +37,11 @@ All notable changes to this project are documented here. The format is based on 
 ### Fixed
 - Turbopack root warning by pinning `turbopack.root` to `web/` in `next.config.ts`.
 - "Bundle scanned" toast in the submit form now reflects the actual scan layout (`single-source` for raw `.sol` uploads).
+
+### Changed (this release)
+- Trimmed [`chains.ts`](web/src/lib/chains.ts) + [`rpc.ts`](web/src/lib/rpc.ts) to **Ethereum mainnet only** for this phase. L2s + testnets will be re-added once the lending fast-path is stable.
+- `evaluateParameters` now accepts an `archetype` argument; the values route ([`api/jobs/[id]/values/route.ts`](web/src/app/api/jobs/[id]/values/route.ts)) passes `job.analysis.archetype` through so archetype-specific fast-paths can be selected.
+- `tsconfig.target` bumped from `ES2017` → `ES2020` so we can use native BigInt literals (`10n ** 27n`) in the lending math.
 
 ## [0.1.0] - 2026-04-30
 
