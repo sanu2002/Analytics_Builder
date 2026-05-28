@@ -316,7 +316,9 @@ const TIER_BALANCED_DEEP: TierConfig = {
   tier: "balanced-deep",
   model: "claude-sonnet-4-6",
   thinkingEnabled: true,
-  maxTokens: 12000,
+  // adaptive thinking shares this budget with output — large protocols need
+  // headroom for both. 12K was too low and caused mid-JSON truncation on Aave-class bundles.
+  maxTokens: 24000,
   effort: "high",
 };
 
@@ -324,7 +326,7 @@ const TIER_DEEP: TierConfig = {
   tier: "deep",
   model: "claude-opus-4-7",
   thinkingEnabled: true,
-  maxTokens: 16000,
+  maxTokens: 32000,
   effort: "high",
 };
 
@@ -388,11 +390,15 @@ function validateAnalysis(a: Analysis): { ok: true } | { ok: false; reason: stri
 
 // ─── Single Claude call ─────────────────────────────────────────────────────
 
+type RunResult =
+  | { ok: true; analysis: Analysis }
+  | { ok: false; parseError: string; rawText: string };
+
 async function runClaude(
   client: Anthropic,
   userMessage: string,
   tier: TierConfig
-): Promise<Analysis> {
+): Promise<RunResult> {
   type StreamParams = Parameters<typeof client.messages.stream>[0];
 
   const params: StreamParams = {
@@ -425,9 +431,13 @@ async function runClaude(
     throw new Error("Claude returned no text block");
   }
   try {
-    return JSON.parse(textBlock.text) as Analysis;
+    return { ok: true, analysis: JSON.parse(textBlock.text) as Analysis };
   } catch (err) {
-    throw new Error(`Failed to parse analysis JSON: ${(err as Error).message}`);
+    return {
+      ok: false,
+      parseError: (err as Error).message,
+      rawText: textBlock.text,
+    };
   }
 }
 
@@ -511,17 +521,39 @@ export async function analyzeProtocol(
   // 4. First call
   const client = new Anthropic();
   const userMessage = buildUserMessage(input, sources);
-  let analysis = await runClaude(client, userMessage, firstTier);
+  const first = await runClaude(client, userMessage, firstTier);
 
-  // 5. Validate → retry on Opus if gate fails (and we aren't already on Opus)
+  // Determine whether to retry. A parse error (output truncation) is the same
+  // signal as a gate failure: the first tier didn't produce a usable result.
+  let analysis: Analysis | undefined;
   let activeTier = firstTier;
   let retried = false;
   let gateReason: string | undefined;
-  const gate = validateAnalysis(analysis);
 
-  if (!gate.ok && firstTier.tier !== "deep") {
-    gateReason = gate.reason;
-    callbacks?.onGateFailure?.(gate.reason);
+  if (first.ok) {
+    const gate = validateAnalysis(first.analysis);
+    if (gate.ok) {
+      analysis = first.analysis;
+    } else {
+      gateReason = gate.reason;
+    }
+  } else {
+    gateReason = `output truncated / unparseable JSON (${first.parseError})`;
+  }
+
+  if (!analysis) {
+    callbacks?.onGateFailure?.(gateReason ?? "unknown failure");
+
+    if (firstTier.tier === "deep") {
+      // Already on Opus and still failed — surface the raw text so the caller
+      // can see what went wrong rather than silently throwing.
+      throw new Error(
+        first.ok
+          ? `Quality gate failed on ${firstTier.model}: ${gateReason}`
+          : `Failed to parse JSON from ${firstTier.model}: ${first.parseError}`
+      );
+    }
+
     callbacks?.onRoute?.({
       tier: TIER_DEEP.tier,
       model: TIER_DEEP.model,
@@ -530,13 +562,15 @@ export async function analyzeProtocol(
       inputTokensEstimate,
       isRetry: true,
     });
-    analysis = await runClaude(client, userMessage, TIER_DEEP);
+    const retry = await runClaude(client, userMessage, TIER_DEEP);
+    if (!retry.ok) {
+      throw new Error(
+        `Failed to parse JSON from ${TIER_DEEP.model} on retry: ${retry.parseError}`
+      );
+    }
+    analysis = retry.analysis;
     activeTier = TIER_DEEP;
     retried = true;
-  } else if (!gate.ok) {
-    // already on Opus and still failed — surface but return what we have
-    gateReason = gate.reason;
-    callbacks?.onGateFailure?.(gate.reason);
   }
 
   // 6. Cache + return

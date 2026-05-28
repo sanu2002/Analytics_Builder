@@ -1,5 +1,28 @@
-import { analyzeProtocol, type Analysis } from "./claude-pipeline";
+import { analyzeProtocol, type Analysis, type Tier } from "./claude-pipeline";
 import type { JobRun, Phase, PhaseId } from "./mock-job";
+
+// ─── ETA modeling ───────────────────────────────────────────────────────────
+// Best-effort estimates that we refine as the pipeline reveals more.
+// Numbers reflect total job latency (Claude call + ~3s of phase animation).
+
+function initialEstimateMs(bundleSize: number): number {
+  // Pre-extraction guess based on raw zip / file size — bundleSize is bytes.
+  if (bundleSize <= 50_000) return 25_000;       // ≤50 KB → likely Haiku/Sonnet fast
+  if (bundleSize <= 5_000_000) return 60_000;    // ≤5 MB → likely Sonnet balanced
+  return 150_000;                                  // big zip (Aave-class) → balanced-deep
+}
+
+function tierEstimateMs(tier: Tier): number {
+  switch (tier) {
+    case "fast": return 20_000;          // Haiku, no thinking
+    case "balanced": return 45_000;      // Sonnet, no thinking
+    case "balanced-deep": return 150_000;// Sonnet + adaptive thinking, large source
+    case "deep": return 180_000;         // Opus + adaptive thinking
+  }
+}
+
+const OPUS_RETRY_BUDGET_MS = 180_000;  // Opus retry on top of elapsed
+const CACHE_HIT_MS = 3_000;
 
 declare global {
   // eslint-disable-next-line no-var
@@ -127,7 +150,7 @@ export function createJob(id: string, input: CreateJobInput): JobRun {
     archetype: "Pending classification…",
     status: "running",
     startedAt,
-    estimatedMs: 60_000,
+    estimatedMs: initialEstimateMs(input.bundleSize),
     durationMs: 0,
     currentPhase: "parsing",
     stats: { parameters: 0, riskSurfaces: 0, fetchCalls: 0 },
@@ -196,6 +219,7 @@ async function runPipeline(id: string, input: CreateJobInput) {
       {
         onCacheHit: (key) => {
           update(id, (j) => {
+            j.estimatedMs = CACHE_HIT_MS;
             log(
               j,
               "classification",
@@ -205,6 +229,15 @@ async function runPipeline(id: string, input: CreateJobInput) {
         },
         onRoute: ({ tier, model, thinkingEnabled, sourceBytes, inputTokensEstimate, isRetry }) => {
           update(id, (j) => {
+            const elapsedMs = Date.now() - new Date(j.startedAt).getTime();
+            if (isRetry) {
+              // Add Opus budget on top of whatever has already elapsed.
+              j.estimatedMs = elapsedMs + OPUS_RETRY_BUDGET_MS;
+            } else {
+              // First-tier pick: use the per-tier budget, but never less than
+              // current elapsed + a small buffer (would look like "overdue").
+              j.estimatedMs = Math.max(elapsedMs + 5_000, tierEstimateMs(tier));
+            }
             const kb = (sourceBytes / 1024).toFixed(1);
             const tk = inputTokensEstimate.toLocaleString();
             const thinking = thinkingEnabled ? "adaptive thinking" : "no thinking";
