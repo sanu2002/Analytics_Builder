@@ -5,6 +5,13 @@ All notable changes to this project are documented here. The format is based on 
 ## [Unreleased]
 
 ### Added
+- **Tiered Claude pipeline with quality-gated retry and SHA-256 dedup cache** ([`claude-pipeline.ts`](web/src/lib/claude-pipeline.ts), [`analysis-cache.ts`](web/src/lib/analysis-cache.ts)).
+  - Routes by source size: Haiku 4.5 (≤ 25 KB), Sonnet 4.6 (25 KB – 320 KB, no thinking), Sonnet 4.6 + adaptive thinking (> 320 KB).
+  - Quality gate validates `confidence ≥ 0.7`, archetype-specific parameter count minimums, and ≥ 50% parameters with a clear source. On failure, **auto-retries on Opus 4.7 with adaptive thinking** — no quality regression vs. the previous Opus-only setup on cases that need Opus.
+  - Result-level dedup: identical submissions (same protocol + sources + contracts + description, hashed with SHA-256) are served from an in-process LRU cache (bounded 50, on `globalThis.__analysisCache`). Re-running the same bundle costs $0.
+  - `analyzeProtocol` now returns `{ analysis, meta }` and accepts `AnalyzeProtocolCallbacks` (`onCacheHit`, `onRoute`, `onGateFailure`) — the build console uses these to surface live routing/cache/retry events in the log stream.
+  - New optional `forceDeep` flag on `AnalysisInput` skips routing and uses the Opus 4.7 deep tier (reserved for a future "Deep analysis" UI toggle).
+  - Average cost per analysis drops ~5× on typical protocols (Opus-only baseline → tiered) while preserving Opus output on jobs that fail the gate. See [getting-started.md](docs/getting-started.md) and [architecture.md](docs/architecture.md) for the routing table and gate criteria.
 - Single `.sol` / `.vy` upload support (in addition to `.zip` project bundles).
 - `(i)` info tooltip on the Project source section explaining the ZIP vs single-file tradeoff.
 - Live on-chain value evaluator — reads ETH balance, deployed bytecode hash, chain ID metadata, and ABI-described state vars via public RPCs.

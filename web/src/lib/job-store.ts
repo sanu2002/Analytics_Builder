@@ -178,19 +178,64 @@ async function runPipeline(id: string, input: CreateJobInput) {
     markPhase(j, "parsing", "done");
     log(j, "parsing", `Resolved ${input.contracts.length} address(es); selected source files for analysis`);
     markPhase(j, "classification", "running");
-    log(j, "classification", "Calling Claude Opus 4.7 with adaptive thinking…");
+    log(j, "classification", "Hashing sources and checking cache…");
   });
 
-  // Phase 2 — classification (Claude call)
+  // Phase 2 — classification (Claude call, tiered routing + gate + cache)
   let analysis: Analysis;
   try {
-    analysis = await analyzeProtocol({
-      protocol: input.protocol,
-      websiteUrl: input.websiteUrl,
-      description: input.description,
-      contracts: input.contracts,
-      bundleBuffer: input.bundleBuffer,
-      bundleName: input.bundleName,
+    const result = await analyzeProtocol(
+      {
+        protocol: input.protocol,
+        websiteUrl: input.websiteUrl,
+        description: input.description,
+        contracts: input.contracts,
+        bundleBuffer: input.bundleBuffer,
+        bundleName: input.bundleName,
+      },
+      {
+        onCacheHit: (key) => {
+          update(id, (j) => {
+            log(
+              j,
+              "classification",
+              `Cache hit (${key.slice(0, 10)}…) — reusing prior analysis (no API call)`
+            );
+          });
+        },
+        onRoute: ({ tier, model, thinkingEnabled, sourceBytes, inputTokensEstimate, isRetry }) => {
+          update(id, (j) => {
+            const kb = (sourceBytes / 1024).toFixed(1);
+            const tk = inputTokensEstimate.toLocaleString();
+            const thinking = thinkingEnabled ? "adaptive thinking" : "no thinking";
+            const prefix = isRetry ? "Retrying on" : "Routing to";
+            log(
+              j,
+              "classification",
+              `${prefix} ${model} [${tier}, ${thinking}] — ${kb} KB source / ~${tk} tokens`
+            );
+          });
+        },
+        onGateFailure: (reason) => {
+          update(id, (j) => {
+            log(j, "classification", `Quality gate failed: ${reason}`, "warn");
+          });
+        },
+      }
+    );
+    analysis = result.analysis;
+    update(id, (j) => {
+      const meta = result.meta;
+      if (meta.cached) {
+        log(j, "classification", "Returned cached analysis — $0.00 spent");
+      } else {
+        const note = meta.retried ? " (after Opus retry)" : "";
+        log(
+          j,
+          "classification",
+          `Analysis complete via ${meta.model}${note}`
+        );
+      }
     });
   } catch (err) {
     update(id, (j) => {

@@ -1,5 +1,10 @@
 import Anthropic from "@anthropic-ai/sdk";
 import JSZip from "jszip";
+import {
+  computeCacheKey,
+  getCachedAnalysis,
+  setCachedAnalysis,
+} from "./analysis-cache";
 
 export type RiskSurface =
   | "solvency"
@@ -36,6 +41,39 @@ export type AnalysisInput = {
   contracts: { name: string; address: string; chainId: number }[];
   bundleBuffer: Buffer;
   bundleName: string;
+  /** Force the deep (Opus 4.7 + adaptive thinking) tier regardless of size. */
+  forceDeep?: boolean;
+};
+
+export type Tier = "fast" | "balanced" | "balanced-deep" | "deep";
+
+export type AnalysisMeta = {
+  tier: Tier;
+  model: string;
+  thinkingEnabled: boolean;
+  retried: boolean;
+  cached: boolean;
+  sourceBytes: number;
+  inputTokensEstimate: number;
+  gateReason?: string;
+};
+
+export type AnalysisResult = {
+  analysis: Analysis;
+  meta: AnalysisMeta;
+};
+
+export type AnalyzeProtocolCallbacks = {
+  onCacheHit?: (key: string) => void;
+  onRoute?: (info: {
+    tier: Tier;
+    model: string;
+    thinkingEnabled: boolean;
+    sourceBytes: number;
+    inputTokensEstimate: number;
+    isRetry: boolean;
+  }) => void;
+  onGateFailure?: (reason: string) => void;
 };
 
 const SYSTEM_PROMPT = `You are a senior DeFi systems engineer, risk analyst, and product designer.
@@ -248,13 +286,164 @@ function looksLikeZipBytes(buf: Buffer): boolean {
   return buf.length >= 4 && buf[0] === 0x50 && buf[1] === 0x4b && buf[2] === 0x03 && buf[3] === 0x04;
 }
 
-export async function analyzeProtocol(input: AnalysisInput): Promise<Analysis> {
+// ─── Routing ────────────────────────────────────────────────────────────────
+
+type TierConfig = {
+  tier: Tier;
+  model: string;
+  thinkingEnabled: boolean;
+  maxTokens: number;
+  effort: "low" | "medium" | "high";
+};
+
+const TIER_FAST: TierConfig = {
+  tier: "fast",
+  model: "claude-haiku-4-5",
+  thinkingEnabled: false,
+  maxTokens: 4000,
+  effort: "medium",
+};
+
+const TIER_BALANCED: TierConfig = {
+  tier: "balanced",
+  model: "claude-sonnet-4-6",
+  thinkingEnabled: false,
+  maxTokens: 8000,
+  effort: "medium",
+};
+
+const TIER_BALANCED_DEEP: TierConfig = {
+  tier: "balanced-deep",
+  model: "claude-sonnet-4-6",
+  thinkingEnabled: true,
+  maxTokens: 12000,
+  effort: "high",
+};
+
+const TIER_DEEP: TierConfig = {
+  tier: "deep",
+  model: "claude-opus-4-7",
+  thinkingEnabled: true,
+  maxTokens: 16000,
+  effort: "high",
+};
+
+const FAST_MAX_BYTES = 25_000; // ~6K tokens — Counter / plain ERC20
+const BALANCED_MAX_BYTES = 320_000; // ~80K tokens — most realistic protocols
+
+function pickTier(sourceBytes: number, forceDeep: boolean): TierConfig {
+  if (forceDeep) return TIER_DEEP;
+  if (sourceBytes <= FAST_MAX_BYTES) return TIER_FAST;
+  if (sourceBytes <= BALANCED_MAX_BYTES) return TIER_BALANCED;
+  return TIER_BALANCED_DEEP;
+}
+
+// ─── Quality gate ───────────────────────────────────────────────────────────
+
+function archetypeMinParams(archetype: string): number {
+  const a = (archetype ?? "").toLowerCase();
+  if (a.includes("lending")) return 10;
+  if (a.includes("perp")) return 8;
+  if (a.includes("cdp")) return 8;
+  if (a.includes("amm") || a.includes("dex")) return 6;
+  if (a.includes("lst") || a.includes("lrt") || a.includes("liquid staking")) return 6;
+  if (a.includes("rwa") || a.includes("vault")) return 6;
+  if (a.includes("option")) return 6;
+  if (a.includes("restaking")) return 6;
+  if (a.includes("yield")) return 5;
+  if (a.includes("oracle")) return 4;
+  if (a.includes("governance")) return 4;
+  return 4;
+}
+
+function validateAnalysis(a: Analysis): { ok: true } | { ok: false; reason: string } {
+  if (typeof a.confidence !== "number" || a.confidence < 0.7) {
+    const c = typeof a.confidence === "number" ? a.confidence.toFixed(2) : "n/a";
+    return { ok: false, reason: `low confidence (${c})` };
+  }
+  if (!Array.isArray(a.parameters)) {
+    return { ok: false, reason: "parameters missing or not an array" };
+  }
+  const minParams = archetypeMinParams(a.archetype);
+  if (a.parameters.length < minParams) {
+    return {
+      ok: false,
+      reason: `only ${a.parameters.length} parameters (expected ≥${minParams} for ${a.archetype})`,
+    };
+  }
+  const unclear = a.parameters.filter((p) => {
+    const src = (p.source ?? "").trim();
+    if (src === "") return true;
+    if (/^(unknown|n\/?a|none|tbd|todo)/i.test(src)) return true;
+    return false;
+  });
+  if (unclear.length > a.parameters.length * 0.5) {
+    return {
+      ok: false,
+      reason: `${unclear.length}/${a.parameters.length} parameters have unclear source`,
+    };
+  }
+  return { ok: true };
+}
+
+// ─── Single Claude call ─────────────────────────────────────────────────────
+
+async function runClaude(
+  client: Anthropic,
+  userMessage: string,
+  tier: TierConfig
+): Promise<Analysis> {
+  type StreamParams = Parameters<typeof client.messages.stream>[0];
+
+  const params: StreamParams = {
+    model: tier.model,
+    max_tokens: tier.maxTokens,
+    output_config: {
+      effort: tier.effort,
+      format: { type: "json_schema", schema: ANALYSIS_SCHEMA },
+    },
+    system: [
+      {
+        type: "text",
+        text: SYSTEM_PROMPT,
+        cache_control: { type: "ephemeral" },
+      },
+    ],
+    messages: [{ role: "user", content: userMessage }],
+  };
+
+  if (tier.thinkingEnabled) {
+    (params as StreamParams & { thinking?: { type: "adaptive" } }).thinking = {
+      type: "adaptive",
+    };
+  }
+
+  const stream = client.messages.stream(params);
+  const finalMessage = await stream.finalMessage();
+  const textBlock = finalMessage.content.find((b) => b.type === "text");
+  if (!textBlock || textBlock.type !== "text") {
+    throw new Error("Claude returned no text block");
+  }
+  try {
+    return JSON.parse(textBlock.text) as Analysis;
+  } catch (err) {
+    throw new Error(`Failed to parse analysis JSON: ${(err as Error).message}`);
+  }
+}
+
+// ─── Orchestrator ───────────────────────────────────────────────────────────
+
+export async function analyzeProtocol(
+  input: AnalysisInput,
+  callbacks?: AnalyzeProtocolCallbacks
+): Promise<AnalysisResult> {
   if (!process.env.ANTHROPIC_API_KEY) {
     throw new Error(
       "ANTHROPIC_API_KEY is not set. Add it to web/.env.local to enable real analysis."
     );
   }
 
+  // 1. Extract sources
   const lowerName = input.bundleName.toLowerCase();
   const isZip = lowerName.endsWith(".zip") || looksLikeZipBytes(input.bundleBuffer);
 
@@ -268,7 +457,6 @@ export async function analyzeProtocol(input: AnalysisInput): Promise<Analysis> {
       );
     }
   } else {
-    // Single source file
     const content = input.bundleBuffer.toString("utf-8");
     if (content.length === 0) {
       throw new Error("Source file is empty");
@@ -281,39 +469,89 @@ export async function analyzeProtocol(input: AnalysisInput): Promise<Analysis> {
     sources = [{ path: input.bundleName, content }];
   }
 
-  const client = new Anthropic();
-  const userMessage = buildUserMessage(input, sources);
+  const sourceBytes = sources.reduce((n, s) => n + s.content.length, 0);
+  const inputTokensEstimate = Math.round(sourceBytes / 4);
 
-  const stream = client.messages.stream({
-    model: "claude-opus-4-7",
-    max_tokens: 32000,
-    thinking: { type: "adaptive" },
-    output_config: {
-      effort: "high",
-      format: { type: "json_schema", schema: ANALYSIS_SCHEMA },
-    },
-    system: [
-      {
-        type: "text",
-        text: SYSTEM_PROMPT,
-        cache_control: { type: "ephemeral" },
+  // 2. Cache lookup
+  const cacheKey = computeCacheKey({
+    protocol: input.protocol,
+    websiteUrl: input.websiteUrl,
+    description: input.description,
+    contracts: input.contracts,
+    sources,
+  });
+  const cached = getCachedAnalysis(cacheKey);
+  if (cached) {
+    callbacks?.onCacheHit?.(cacheKey);
+    return {
+      analysis: cached,
+      meta: {
+        tier: "fast",
+        model: "(cache hit)",
+        thinkingEnabled: false,
+        retried: false,
+        cached: true,
+        sourceBytes,
+        inputTokensEstimate,
       },
-    ],
-    messages: [{ role: "user", content: userMessage }],
+    };
+  }
+
+  // 3. Pick tier
+  const firstTier = pickTier(sourceBytes, !!input.forceDeep);
+  callbacks?.onRoute?.({
+    tier: firstTier.tier,
+    model: firstTier.model,
+    thinkingEnabled: firstTier.thinkingEnabled,
+    sourceBytes,
+    inputTokensEstimate,
+    isRetry: false,
   });
 
-  const finalMessage = await stream.finalMessage();
-  const textBlock = finalMessage.content.find((b) => b.type === "text");
-  if (!textBlock || textBlock.type !== "text") {
-    throw new Error("Claude returned no text block");
+  // 4. First call
+  const client = new Anthropic();
+  const userMessage = buildUserMessage(input, sources);
+  let analysis = await runClaude(client, userMessage, firstTier);
+
+  // 5. Validate → retry on Opus if gate fails (and we aren't already on Opus)
+  let activeTier = firstTier;
+  let retried = false;
+  let gateReason: string | undefined;
+  const gate = validateAnalysis(analysis);
+
+  if (!gate.ok && firstTier.tier !== "deep") {
+    gateReason = gate.reason;
+    callbacks?.onGateFailure?.(gate.reason);
+    callbacks?.onRoute?.({
+      tier: TIER_DEEP.tier,
+      model: TIER_DEEP.model,
+      thinkingEnabled: TIER_DEEP.thinkingEnabled,
+      sourceBytes,
+      inputTokensEstimate,
+      isRetry: true,
+    });
+    analysis = await runClaude(client, userMessage, TIER_DEEP);
+    activeTier = TIER_DEEP;
+    retried = true;
+  } else if (!gate.ok) {
+    // already on Opus and still failed — surface but return what we have
+    gateReason = gate.reason;
+    callbacks?.onGateFailure?.(gate.reason);
   }
 
-  let analysis: Analysis;
-  try {
-    analysis = JSON.parse(textBlock.text) as Analysis;
-  } catch (err) {
-    throw new Error(`Failed to parse analysis JSON: ${(err as Error).message}`);
-  }
-
-  return analysis;
+  // 6. Cache + return
+  setCachedAnalysis(cacheKey, analysis);
+  return {
+    analysis,
+    meta: {
+      tier: activeTier.tier,
+      model: activeTier.model,
+      thinkingEnabled: activeTier.thinkingEnabled,
+      retried,
+      cached: false,
+      sourceBytes,
+      inputTokensEstimate,
+      gateReason,
+    },
+  };
 }

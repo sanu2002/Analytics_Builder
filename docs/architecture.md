@@ -1,6 +1,6 @@
 # Architecture
 
-Analytics Builder is a single Next.js app. There's no separate backend, no database, no queue — just App Router routes, an in-memory job store, one Claude call per submission, and ethers.js for on-chain reads.
+Analytics Builder is a single Next.js app. There's no separate backend, no database, no queue — just App Router routes, an in-memory job store, a **tiered Claude pipeline (Haiku → Sonnet → Opus) with a quality gate and SHA-256 dedup cache**, and ethers.js for on-chain reads.
 
 ## High-level flow
 
@@ -43,12 +43,12 @@ All routes are Node runtime (`export const runtime = "nodejs"`).
 
 ## Job store
 
-In-memory `Map<string, JobRun>` pinned to `globalThis.__jobStore` so HMR doesn't lose state ([job-store.ts:6-9](../web/src/lib/job-store.ts#L6-L9)).
+In-memory `Map<string, JobRun>` pinned to `globalThis.__jobStore` so HMR doesn't lose state ([job-store.ts:6-9](../web/src/lib/job-store.ts#L6-L9)). The analysis-result cache in [`analysis-cache.ts`](../web/src/lib/analysis-cache.ts) is a separate `Map` on `globalThis.__analysisCache` (bounded to 50, LRU).
 
 Consequences:
 - **Single-process only.** No horizontal scaling, no sticky-session load balancer.
-- **Process restart loses everything.** Build a real job in dev, restart `next dev`, and you'll get 404 on the dashboard URL.
-- **No persistence.** Storage is intentional — this is a thin shim for the analysis pipeline, not a production job runner.
+- **Process restart loses everything** (including the dedup cache). Build a real job in dev, restart `next dev`, and you'll get 404 on the dashboard URL and the next identical submission will re-bill.
+- **No persistence.** Storage is intentional — this is a thin shim for the analysis pipeline, not a production job runner. A future PR can move the cache to Vercel KV / Postgres so dedup survives restarts and multi-instance.
 
 The `demo-aave-v3` ID is a static `MOCK_JOB` ([mock-job.ts:75](../web/src/lib/mock-job.ts#L75)) served by `lookupJob()` so the dashboard demo works without running the pipeline.
 
@@ -59,7 +59,7 @@ The `demo-aave-v3` ID is a static `MOCK_JOB` ([mock-job.ts:75](../web/src/lib/mo
 | Phase | Real work? | Timing |
 |---|---|---|
 | `parsing` | No (already done at submit time) | 600ms sleep |
-| `classification` | **Yes — single Claude Opus 4.7 call** | Claude latency (~30s small, ~3min large) |
+| `classification` | **Yes — tiered Claude call (Haiku / Sonnet / Opus) + quality gate + optional Opus retry** | Claude latency (~5–15s Haiku/Sonnet, ~30–90s with thinking, ~120s on Opus retry) |
 | `extraction` | No (uses the same Claude response) | 400ms sleep |
 | `fetch_plan` | No (counts `needs_indexing` params) | 400ms sleep |
 | `branding` | No (auto-extract deferred; emits neutral default) | 800ms sleep |
@@ -67,14 +67,72 @@ The `demo-aave-v3` ID is a static `MOCK_JOB` ([mock-job.ts:75](../web/src/lib/mo
 
 Failure in phase 2 marks the current phase as `failed`, sets `job.status = "failed"`, and surfaces the raw error in the build console's failure card.
 
-## Claude integration
+## Claude integration — tiered routing pipeline
 
-[`claude-pipeline.ts`](../web/src/lib/claude-pipeline.ts) wraps the Anthropic SDK call.
+[`claude-pipeline.ts`](../web/src/lib/claude-pipeline.ts) is no longer a single Opus call. It implements:
 
-- **Model:** `claude-opus-4-7` (hard-coded at [line 288](../web/src/lib/claude-pipeline.ts#L288))
-- **Thinking:** `{ type: "adaptive" }`
-- **Structured output:** JSON Schema (`ANALYSIS_SCHEMA`), `effort: "high"`
-- **Prompt caching:** system prompt marked `cache_control: { type: "ephemeral" }` — the system prompt is ~3 KB of DeFi context + audit risk reference, and the cache hit dominates cost on repeat runs.
+```
+extract sources ──► SHA-256 cache check ──► pick tier ──► call Claude
+                              │                                  │
+                              ▼ hit                              ▼
+                       return cached                       validate (gate)
+                                                                 │
+                                                  pass ◄─────────┴─────────► fail
+                                                    │                         │
+                                                    ▼                         ▼
+                                              cache + return         retry on Opus 4.7
+                                                                              │
+                                                                              ▼
+                                                                       cache + return
+```
+
+### Tier selection ([claude-pipeline.ts](../web/src/lib/claude-pipeline.ts))
+
+Routing is by uncompressed source byte total (post-exclusion):
+
+| Tier | Model | Thinking | `max_tokens` | When |
+|---|---|---|---|---|
+| `fast` | `claude-haiku-4-5` | off | 4 000 | ≤ 25 KB source (Counter, plain ERC20) |
+| `balanced` | `claude-sonnet-4-6` | off | 8 000 | 25 KB – 320 KB (~80K input tokens) |
+| `balanced-deep` | `claude-sonnet-4-6` | adaptive | 12 000 | > 320 KB |
+| `deep` | `claude-opus-4-7` | adaptive | 16 000 | `forceDeep: true` from caller, OR retry after gate failure |
+
+### Quality gate
+
+A first-tier response is validated against:
+- `confidence ≥ 0.7`
+- Parameter count ≥ archetype minimum (lending=10, perps=8, CDP=8, AMM/LST/RWA/options/restaking=6, yield=5, oracle/governance/other=4)
+- Fewer than 50% of parameters have an empty or `unknown/n-a/none/tbd` source
+
+If any check fails *and* we weren't already on Opus, the pipeline **auto-retries on `claude-opus-4-7` with adaptive thinking** and returns that result. The retry reason is surfaced via the `onGateFailure` callback so the build console logs it.
+
+### Result-level dedup
+
+[`analysis-cache.ts`](../web/src/lib/analysis-cache.ts) keys analyses by SHA-256 of:
+- protocol name (lowercased, trimmed)
+- website URL (lowercased, trimmed)
+- description (trimmed)
+- contracts (sorted by chain + address, normalized)
+- sources (sorted by path; full content hashed)
+
+In-process `Map` bounded to 50 entries with LRU eviction, pinned to `globalThis.__analysisCache` so HMR doesn't lose it. **Re-running an identical bundle costs $0 and returns in milliseconds.**
+
+### Caller surface
+
+```ts
+const result = await analyzeProtocol(input, {
+  onCacheHit:    (key)  => …,
+  onRoute:       (info) => …,  // { tier, model, thinkingEnabled, sourceBytes, … , isRetry }
+  onGateFailure: (reason) => …,
+});
+// result.analysis  → the Analysis object
+// result.meta      → { tier, model, thinkingEnabled, retried, cached, sourceBytes, inputTokensEstimate, gateReason? }
+```
+
+### Stable wiring
+
+- **Prompt caching:** system prompt marked `cache_control: { type: "ephemeral" }` on every tier — the system prompt is ~3 KB of DeFi context + audit risk reference, and the cache hit dominates cost on repeat runs.
+- **Structured output:** JSON Schema (`ANALYSIS_SCHEMA`); `effort` is `medium` on `balanced`/`fast`, `high` on the deep tiers.
 - **Source cap:** `MAX_SOURCE_BYTES = 600_000`. Files are sorted by path priority (`src/`, `contracts/` first) and truncated when the cap is hit.
 - **Exclusion regex:** `test/`, `tests/`, `script/`, `scripts/`, `mock/`, `mocks/`, `lib/forge-std/`, `lib/openzeppelin/`, `node_modules/`, `cache/`, `broadcast/`.
 

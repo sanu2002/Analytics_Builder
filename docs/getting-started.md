@@ -3,8 +3,13 @@
 ## Prerequisites
 
 - **Node.js 20.18+** (required by Next.js 16 + Turbopack)
-- **Anthropic API key** with Claude Opus 4.7 access — get one at [console.anthropic.com](https://console.anthropic.com)
-- **~$5 of API credit** for testing (one Aave V3 analysis ≈ $2-3; smaller protocols ≈ $0.05-1.00)
+- **Anthropic API key** with Claude Haiku 4.5 + Sonnet 4.6 + Opus 4.7 access — get one at [console.anthropic.com](https://console.anthropic.com). The tiered pipeline auto-selects between them based on source size and quality gate; Opus is only used as the retry tier (or via `forceDeep`).
+- **~$2 of API credit** is plenty for testing the new tiered pipeline:
+  - Counter / plain ERC20 (≤ 25 KB source) → Haiku 4.5, **≈ $0.05** per analysis
+  - Typical protocol (Uniswap v2 / mid-size lending) → Sonnet 4.6 with thinking off, **≈ $0.25**
+  - Large protocol (Aave-class, > 320 KB source) → Sonnet 4.6 with adaptive thinking, **≈ $0.80**
+  - Opus 4.7 retry (when the quality gate fails on the first response) → **+ $1.50–$3.75**
+  - Re-running an identical bundle (same protocol + sources + contracts + description) → **$0** (SHA-256 dedup cache hit)
 
 ## Local setup
 
@@ -54,7 +59,13 @@ You'll be redirected to `/jobs/<id>` — the build console.
 The build console polls every 700ms and updates phases live:
 
 1. **Parsing & ABI resolution** — flips green in ~600ms.
-2. **Archetype classification** — Claude Opus 4.7 (adaptive thinking, cached system prompt) runs here. Takes ~30 seconds for a small contract, up to a few minutes for large bundles like Aave V3.
+2. **Archetype classification** — The tiered Claude pipeline runs here. The log stream tells you exactly what happened:
+   - `Hashing sources and checking cache…` — computes a SHA-256 over the bundle + protocol + contracts + description.
+   - `Cache hit (…) — reusing prior analysis (no API call)` — identical to a previous submission; returns in ~10ms.
+   - `Routing to claude-haiku-4-5 [fast, no thinking] — 12.3 KB source / ~3,072 tokens` — Haiku tier, takes ~5–10 seconds.
+   - `Routing to claude-sonnet-4-6 [balanced, no thinking] — 87.4 KB source / ~22,000 tokens` — Sonnet tier, ~15–25 seconds.
+   - `Routing to claude-sonnet-4-6 [balanced-deep, adaptive thinking] — 412 KB source / ~105,000 tokens` — Sonnet with thinking for large bundles, ~60–90 seconds.
+   - `Quality gate failed: low confidence (0.55)` then `Retrying on claude-opus-4-7 [deep, adaptive thinking] …` — automatic Opus escalation when the first-tier response is weak; adds ~60–120 seconds and bumps cost to the Opus tier for that run.
 3. **Parameter & risk-surface extraction** — flips green when Claude returns (the classification call also emits the parameter list).
 4. **Fetch-plan generation** — derived from Claude's output, ~400ms.
 5. **Brand extraction & token emission** — currently emits the neutral default theme (auto-extract is deferred).
@@ -90,7 +101,7 @@ Open the failure card or check the **Logs** tab. The exact error from Claude is 
 |---|---|
 | `credit_balance_too_low` | Top up at [console.anthropic.com](https://console.anthropic.com) → Billing |
 | `invalid_api_key` / `authentication_error` | Check `.env.local` for typos; ensure you restarted `next dev` after editing |
-| `model_not_found` | Your API key doesn't have Opus 4.7 access — request via Anthropic |
+| `model_not_found` | Your API key doesn't have one of the tier models (Haiku 4.5, Sonnet 4.6, or Opus 4.7) — request via Anthropic, or temporarily edit the tier table in [`claude-pipeline.ts`](../web/src/lib/claude-pipeline.ts) to point at a model you do have access to |
 | `ANTHROPIC_API_KEY is not set` | The env var didn't load; confirm the file is `web/.env.local` and restart dev |
 | `Could not find any .sol or .vy sources in the bundle` | Your ZIP has no Solidity/Vyper files after excluding `test/`, `script/`, `mock/`, `lib/forge-std`, `lib/openzeppelin`, `node_modules`, `cache`, `broadcast`. Make sure `src/` or `contracts/` is included. |
 
