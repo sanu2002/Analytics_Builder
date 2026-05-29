@@ -8,7 +8,7 @@ export default async function JobPage({
   params: Promise<{ id: string }>;
 }) {
   const { id } = await params;
-  const job = lookupJob(id);
+  const job = await lookupJob(id);
   if (!job) notFound();
   return <BuildConsole initialJob={job} />;
 }

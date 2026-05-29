@@ -74,7 +74,21 @@ export type AnalyzeProtocolCallbacks = {
     isRetry: boolean;
   }) => void;
   onGateFailure?: (reason: string) => void;
+  /**
+   * Periodic progress signal while a Claude call is in flight. Fires every
+   * ~5–8s with whatever the stream has produced so far. Used by the build
+   * console to tick log lines so a long Claude call doesn't look frozen.
+   */
+  onStreamProgress?: (event: StreamProgressEvent) => void;
 };
+
+export type StreamProgressEvent =
+  /** Heartbeat — no real activity yet, but we want the UI to know we're alive. */
+  | { kind: "heartbeat"; elapsedMs: number }
+  /** Extended thinking is in progress — chars accumulated so far. */
+  | { kind: "thinking"; chars: number; elapsedMs: number }
+  /** Visible JSON output is being generated — chars accumulated so far. */
+  | { kind: "writing"; chars: number; elapsedMs: number };
 
 const SYSTEM_PROMPT = `You are a senior DeFi systems engineer, risk analyst, and product designer.
 
@@ -398,7 +412,8 @@ type RunResult =
 async function runClaude(
   client: Anthropic,
   userMessage: string,
-  tier: TierConfig
+  tier: TierConfig,
+  onProgress?: (e: StreamProgressEvent) => void
 ): Promise<RunResult> {
   type StreamParams = Parameters<typeof client.messages.stream>[0];
 
@@ -426,7 +441,95 @@ async function runClaude(
   }
 
   const stream = client.messages.stream(params);
-  const finalMessage = await stream.finalMessage();
+
+  // Liveness signal: when Claude is taking a long time (especially with
+  // adaptive thinking), the build console UI looks frozen between the
+  // "Routing to …" log and "Analysis complete via …" log. Hook stream
+  // events for real progress, plus a heartbeat that ticks every 8s as a
+  // floor — guarantees the UI has *something* to show every poll cycle.
+  const startedAt = Date.now();
+  let thinkingChars = 0;
+  let writingChars = 0;
+  let phase: "starting" | "thinking" | "writing" = "starting";
+  let lastEmit = startedAt;
+  const EMIT_INTERVAL_MS = 4_000;
+
+  const emitProgress = () => {
+    if (!onProgress) return;
+    const now = Date.now();
+    if (now - lastEmit < EMIT_INTERVAL_MS) return;
+    lastEmit = now;
+    const elapsedMs = now - startedAt;
+    if (phase === "thinking" && thinkingChars > 0) {
+      onProgress({ kind: "thinking", chars: thinkingChars, elapsedMs });
+    } else if (phase === "writing" && writingChars > 0) {
+      onProgress({ kind: "writing", chars: writingChars, elapsedMs });
+    } else {
+      onProgress({ kind: "heartbeat", elapsedMs });
+    }
+  };
+
+  // Best-effort stream event hooks. The SDK may evolve these signatures,
+  // so each attach is wrapped to fail soft (the heartbeat below still
+  // provides a baseline tick rate).
+  try {
+    // Visible text output (the JSON we ultimately want).
+    stream.on("text", (delta: string) => {
+      if (phase !== "writing") phase = "writing";
+      writingChars += delta?.length ?? 0;
+      emitProgress();
+    });
+  } catch {
+    // ignore — stream.on("text") not supported in this SDK version
+  }
+  try {
+    // Thinking deltas (when adaptive thinking is enabled).
+    // The SDK exposes these via a generic streamEvent; we listen broadly.
+    stream.on("streamEvent", (event: unknown) => {
+      const e = event as {
+        type?: string;
+        delta?: { type?: string; thinking?: string };
+        content_block?: { type?: string };
+      };
+      if (e?.type === "content_block_start" && e.content_block?.type === "thinking") {
+        if (phase === "starting") phase = "thinking";
+      }
+      if (e?.type === "content_block_delta" && e.delta?.type === "thinking_delta") {
+        if (phase !== "writing") phase = "thinking";
+        thinkingChars += e.delta.thinking?.length ?? 0;
+        emitProgress();
+      }
+    });
+  } catch {
+    // ignore — streamEvent listener not supported
+  }
+
+  // Heartbeat: floor activity rate so the UI never sits idle > 8s.
+  const heartbeat = onProgress
+    ? setInterval(() => {
+        const elapsedMs = Date.now() - startedAt;
+        // If real progress fired recently, the heartbeat self-suppresses
+        // via lastEmit's gating in emitProgress(). Forcibly emit here.
+        const now = Date.now();
+        if (now - lastEmit < 6_000) return;
+        lastEmit = now;
+        if (phase === "thinking" && thinkingChars > 0) {
+          onProgress({ kind: "thinking", chars: thinkingChars, elapsedMs });
+        } else if (phase === "writing" && writingChars > 0) {
+          onProgress({ kind: "writing", chars: writingChars, elapsedMs });
+        } else {
+          onProgress({ kind: "heartbeat", elapsedMs });
+        }
+      }, 8_000)
+    : null;
+
+  let finalMessage;
+  try {
+    finalMessage = await stream.finalMessage();
+  } finally {
+    if (heartbeat) clearInterval(heartbeat);
+  }
+
   const textBlock = finalMessage.content.find((b) => b.type === "text");
   if (!textBlock || textBlock.type !== "text") {
     throw new Error("Claude returned no text block");
@@ -522,7 +625,7 @@ export async function analyzeProtocol(
   // 4. First call
   const client = new Anthropic();
   const userMessage = buildUserMessage(input, sources);
-  const first = await runClaude(client, userMessage, firstTier);
+  const first = await runClaude(client, userMessage, firstTier, callbacks?.onStreamProgress);
 
   // Determine whether to retry. A parse error (output truncation) is the same
   // signal as a gate failure: the first tier didn't produce a usable result.
@@ -563,7 +666,7 @@ export async function analyzeProtocol(
       inputTokensEstimate,
       isRetry: true,
     });
-    const retry = await runClaude(client, userMessage, TIER_DEEP);
+    const retry = await runClaude(client, userMessage, TIER_DEEP, callbacks?.onStreamProgress);
     if (!retry.ok) {
       throw new Error(
         `Failed to parse JSON from ${TIER_DEEP.model} on retry: ${retry.parseError}`

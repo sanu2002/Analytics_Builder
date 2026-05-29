@@ -20,7 +20,7 @@ export async function POST(
       { status: 400 }
     );
   }
-  const ok = setSelectedParams(id, body.paramIds);
+  const ok = await setSelectedParams(id, body.paramIds);
   if (!ok) {
     return NextResponse.json({ error: "Job not found" }, { status: 404 });
   }

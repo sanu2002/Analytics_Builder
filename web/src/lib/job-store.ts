@@ -1,28 +1,32 @@
 import { analyzeProtocol, type Analysis, type Tier } from "./claude-pipeline";
 import type { JobRun, Phase, PhaseId } from "./mock-job";
+import { persistJob, loadPersistedJob } from "./job-persistence";
 
 // ─── ETA modeling ───────────────────────────────────────────────────────────
 // Best-effort estimates that we refine as the pipeline reveals more.
-// Numbers reflect total job latency (Claude call + ~3s of phase animation).
+// Numbers reflect total job latency observed empirically — Aave V3 (24 MB
+// ZIP, 600 KB source, balanced-deep tier) took 7m 6s in production, so the
+// previous 150s estimate was wildly optimistic. We pad generously and let
+// the heartbeat re-extend if elapsed approaches the estimate.
 
 function initialEstimateMs(bundleSize: number): number {
-  // Pre-extraction guess based on raw zip / file size — bundleSize is bytes.
-  if (bundleSize <= 50_000) return 25_000;       // ≤50 KB → likely Haiku/Sonnet fast
-  if (bundleSize <= 5_000_000) return 60_000;    // ≤5 MB → likely Sonnet balanced
-  return 150_000;                                  // big zip (Aave-class) → balanced-deep
+  if (bundleSize <= 50_000) return 45_000;        // ≤50 KB → fast tier
+  if (bundleSize <= 5_000_000) return 150_000;    // ≤5 MB → balanced tier
+  return 420_000;                                   // big zip → balanced-deep (~7 min)
 }
 
 function tierEstimateMs(tier: Tier): number {
   switch (tier) {
-    case "fast": return 20_000;          // Haiku, no thinking
-    case "balanced": return 45_000;      // Sonnet, no thinking
-    case "balanced-deep": return 150_000;// Sonnet + adaptive thinking, large source
-    case "deep": return 180_000;         // Opus + adaptive thinking
+    case "fast": return 30_000;           // Haiku, no thinking
+    case "balanced": return 90_000;       // Sonnet, no thinking
+    case "balanced-deep": return 420_000; // Sonnet + adaptive thinking (Aave-class)
+    case "deep": return 480_000;          // Opus + adaptive thinking
   }
 }
 
-const OPUS_RETRY_BUDGET_MS = 180_000;  // Opus retry on top of elapsed
+const OPUS_RETRY_BUDGET_MS = 360_000;  // 6 min on top of elapsed
 const CACHE_HIT_MS = 3_000;
+const HEARTBEAT_BUFFER_MS = 30_000;    // when elapsed nears estimate, extend by this
 
 declare global {
   // eslint-disable-next-line no-var
@@ -31,19 +35,44 @@ declare global {
 
 const store = (globalThis.__jobStore ??= new Map<string, JobRun>());
 
+/**
+ * Synchronous in-memory lookup. Use only when you know the request is
+ * hitting the same warm function instance that created the job (e.g.
+ * polling immediately after submit). For dashboard / cross-navigation,
+ * use `lookupStoredJob` which falls back to Blob.
+ */
 export function getStoredJob(id: string): JobRun | undefined {
   return store.get(id);
+}
+
+/**
+ * Resolves a job by id, trying the in-memory cache first and falling back
+ * to durable Blob storage. This is the path the dashboard page and API
+ * routes should use on Vercel — serverless function instances recycle,
+ * so the in-memory cache often misses.
+ */
+export async function lookupStoredJob(id: string): Promise<JobRun | undefined> {
+  const inMem = store.get(id);
+  if (inMem) return inMem;
+  const persisted = await loadPersistedJob(id);
+  if (persisted) {
+    // Hydrate the warm-instance cache so subsequent lookups are fast.
+    store.set(id, persisted);
+    return persisted;
+  }
+  return undefined;
 }
 
 export function listStoredJobs(): JobRun[] {
   return Array.from(store.values());
 }
 
-export function setSelectedParams(id: string, paramIds: string[]) {
-  const j = store.get(id);
+export async function setSelectedParams(id: string, paramIds: string[]) {
+  const j = await lookupStoredJob(id);
   if (!j) return false;
   j.selectedParamIds = paramIds;
   store.set(id, j);
+  void persistJob(j);
   return true;
 }
 
@@ -254,6 +283,29 @@ async function runPipeline(id: string, input: CreateJobInput) {
             log(j, "classification", `Quality gate failed: ${reason}`, "warn");
           });
         },
+        onStreamProgress: (event) => {
+          // Live activity heartbeat so a long Claude call doesn't look
+          // frozen on the build console. Fires every 4–8s with one of:
+          // - heartbeat (no detail), thinking (with chars), writing (with chars)
+          update(id, (j) => {
+            const elapsedS = Math.floor(event.elapsedMs / 1000);
+            const msg =
+              event.kind === "thinking"
+                ? `Claude is thinking — ${event.chars.toLocaleString()} chars · ${elapsedS}s elapsed`
+                : event.kind === "writing"
+                  ? `Generating parameters — ${event.chars.toLocaleString()} chars · ${elapsedS}s elapsed`
+                  : `Still processing — ${elapsedS}s elapsed`;
+            log(j, "classification", msg);
+
+            // Auto-extend the estimate if elapsed is getting close to it
+            // (within 30s). Keeps the progress bar visually moving rather
+            // than sitting at 100% while the call finishes.
+            const elapsedMs = Date.now() - new Date(j.startedAt).getTime();
+            if (elapsedMs > j.estimatedMs - 15_000) {
+              j.estimatedMs = elapsedMs + HEARTBEAT_BUFFER_MS;
+            }
+          });
+        },
       }
     );
     analysis = result.analysis;
@@ -281,6 +333,8 @@ async function runPipeline(id: string, input: CreateJobInput) {
         h.id === id ? { ...h, status: "failed", durationMs: j.durationMs } : h
       );
     });
+    const failed = store.get(id);
+    if (failed) void persistJob(failed);
     return;
   }
 
@@ -365,4 +419,9 @@ async function runPipeline(id: string, input: CreateJobInput) {
       h.id === id ? { ...h, status: "completed", durationMs: j.durationMs } : h
     );
   });
+
+  // Persist the final state to Blob so /dashboard/<id> works even when the
+  // serverless instance that ran the pipeline has been recycled.
+  const finished = store.get(id);
+  if (finished) void persistJob(finished);
 }
