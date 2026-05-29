@@ -14,7 +14,7 @@ export async function GET(
     return NextResponse.json({ error: "Not found" }, { status: 404 });
   }
   if (!job.analysis) {
-    return NextResponse.json({ values: [], reason: "no analysis yet" });
+    return NextResponse.json({ values: [], notes: [], reason: "no analysis yet" });
   }
   const selectedIds = new Set(
     job.selectedParamIds ?? job.analysis.parameters.map((p) => p.id)
@@ -22,8 +22,6 @@ export async function GET(
   const params_ = job.analysis.parameters.filter((p) => selectedIds.has(p.id));
   const contracts = job.contractAbis ?? [];
 
-  const values = await evaluateParameters(params_, contracts, {
-    archetype: job.analysis.archetype,
-  });
-  return NextResponse.json({ values });
+  const { values, notes } = await evaluateParameters(params_, contracts);
+  return NextResponse.json({ values, notes });
 }

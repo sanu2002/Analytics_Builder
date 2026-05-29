@@ -1,6 +1,13 @@
 # Architecture
 
-Analytics Builder is a single Next.js app. There's no separate backend, no database, no queue — just App Router routes, an in-memory job store, a **tiered Claude pipeline (Haiku → Sonnet → Opus) with a quality gate and SHA-256 dedup cache**, and ethers.js for on-chain reads.
+Analytics Builder is a single Next.js app with **no protocol-specific code in the core engine**. The pipeline is:
+
+1. **Tiered Claude classifier** (Haiku → Sonnet → Opus) extracts risk parameters from any submitted Solidity/Vyper bundle.
+2. **Generic evaluator** parses each parameter's `source` string, resolves the target contract + ABI (via uploaded artifacts OR Etherscan fetch), resolves abstract args via enumeration heuristics, and executes batched reads via Multicall3.
+3. **Generic external clients** (DefiLlama by-name, Etherscan ABI fetcher) provide time-series + missing ABIs for any protocol the user submits.
+4. **Optional per-protocol adapters** under `web/src/lib/known-protocols/<name>/` can override anything when richer integration (e.g. subgraph-backed positions) is wanted. None ship by default.
+
+Storage is in-memory (`globalThis.__jobStore` + `globalThis.__analysisCache` + `globalThis.__etherscanAbiCache`). Vercel Blob is used for bundle uploads above ~3.5 MB to bypass the serverless function body limit.
 
 ## High-level flow
 
@@ -151,9 +158,118 @@ Match key: the `name` field on each contract row in `/submit` must equal the JSO
 
 If no ABI is found, the entry is kept with an empty `abi: []` — the evaluator will still serve metadata-only patterns (ETH balance, bytecode, chain ID) but can't call functions.
 
-## Evaluator
+## Generic evaluator (no protocol assumptions)
 
-[`evaluator.ts`](../web/src/lib/evaluator.ts) takes the selected `Parameter[]`, the per-contract `AbiEntry[]`, and the analysis `archetype`, and returns `EvaluatedValue[]`.
+[`evaluator.ts`](../web/src/lib/evaluator.ts) is a thin dispatcher to [`generic-evaluator.ts`](../web/src/lib/generic-evaluator.ts). The generic evaluator processes each parameter through these stages:
+
+### 1. Parse the `source` string ([`source-parser.ts`](../web/src/lib/source-parser.ts))
+
+Claude returns parameter sources as free-form-ish Solidity expressions. The parser turns them into a `CallSite` AST:
+
+```ts
+type CallSite = {
+  contractName: string;        // "Pool" / "PoolDataProvider" / "IERC20"
+  cast?: string;               // for IERC20(addr).fn() form
+  castArg?: SourceArg;
+  functionName: string;        // "getReserveData" / "totalAssets"
+  args: SourceArg[];           // each: literal | abstract({name})
+  path: string[];              // [".liquidityIndex"] for struct-field access
+  atAddress?: string;          // optional trailing 'at 0x…' hint
+};
+```
+
+Supported shapes:
+- `Contract.fn()` — zero-arg.
+- `Contract.fn(arg1, arg2)` — args (literals or abstract names).
+- `Contract.fn(asset).field` — struct field access.
+- `IERC20(address).fn()` — cast form.
+- `Contract.fn(asset) at 0x123…` — explicit address hint.
+
+Anything the parser can't structure returns `null`; the parameter is surfaced as `unsupported` with the original source string for debugging.
+
+### 2. Resolve the contract
+
+`findContract` matches by, in order:
+1. The trailing `at 0x…` address override.
+2. Cast-form address if literal.
+3. Exact case-insensitive name match (`Pool` → `{name: "Pool"}`).
+4. Substring match for graceful handling of `IPool` vs `Pool` / `LendingPool`.
+
+### 3. Resolve the ABI ([`external/etherscan.ts`](../web/src/lib/external/etherscan.ts))
+
+If the matched `ContractEntry` arrived with `abi: []` (the user uploaded source only, not artifacts), the evaluator calls Etherscan v2 with `ETHERSCAN_API_KEY` to fetch the verified ABI. Result is cached in-process for 24h per `(chainId, address)`. Works for any verified contract on any Etherscan-supported chain — no per-protocol bundling required.
+
+If the contract isn't verified or no key is configured, the tile shows `—` with a clear reason in the dashboard banner notes.
+
+### 4. Resolve abstract args ([`arg-resolver.ts`](../web/src/lib/arg-resolver.ts))
+
+When a `CallSite` has an abstract arg like `asset` / `pool` / `market` / `vault`, the resolver scans every contract's ABI for an enumeration getter:
+
+| Abstract arg | Candidate getters |
+|---|---|
+| `asset` / `reserve` | `getReservesList`, `getAllReservesTokens`, `getReserves` |
+| `market` / `cToken` | `allMarkets`, `getMarkets`, `getAllMarkets` |
+| `pool` | `allPools`, `getPools`, `getAllPools` |
+| `vault` | `allVaults`, `getVaults` |
+| `strategy` | `allStrategies`, `getStrategies` |
+| `pair` | `allPairs`, `getPairs` |
+| `user` / `owner` / `borrower` | **not resolvable** — needs indexer, surfaces `arg unresolvable` |
+
+Each candidate must:
+- Take zero arguments.
+- Return `address[]` OR `tuple[]` where one field is an `address` (e.g. Aave's `(string symbol, address tokenAddress)[]`).
+
+First match wins. Returns a list of addresses; the evaluator runs one multicall entry per address.
+
+### 5. Execute via Multicall3 ([`multicall.ts`](../web/src/lib/multicall.ts))
+
+All resolved calls batch into a single `Multicall3.aggregate3` round-trip. Each call carries its own `ethers.Interface` for encode/decode. Per-call `allowFailure: true` means individual reverts don't blow up the batch — they come back as `{ success: false }` rows and the aggregator skips them.
+
+Multicall3 is at `0xcA11bde05977b3631167028862bE2a173976CA11` on every chain the app supports (Ethereum, Base, Polygon, Sepolia, Base Sepolia).
+
+### 6. Aggregate per parameter intent
+
+The aggregator picks one of four kinds based on the parameter's `name` + `description` + `unit`:
+
+| Kind | When | Behavior |
+|---|---|---|
+| `single` | one result | use it as-is |
+| `sum` | name matches `total \| aggregate \| tvl \| borrows \| locked \| deposited`; or unit is `USD` / `count` | bigint sum across results |
+| `weighted-avg` | name matches `average \| avg \| mean \| weighted`; or unit is `%` | equal-weight bigint average |
+| `list` | name matches `per-X \| each \| by Y` | first 3 + `… +N` summary; full array in `value` for a future table view |
+
+Format helpers detect ray (1e27, Aave-style rates), basis points (1e4, configuration values), and USD-scaled integers heuristically. Future work: per-parameter explicit `decimals` hint from Claude.
+
+## External data clients
+
+| Client | Purpose | Auth | Cache |
+|---|---|---|---|
+| [`external/etherscan.ts`](../web/src/lib/external/etherscan.ts) | Fetch verified ABI for any address on any supported chain | `ETHERSCAN_API_KEY` | 24h in-memory per (chainId, address) |
+| [`external/defillama.ts`](../web/src/lib/external/defillama.ts) | Look up a protocol by the user-typed name → TVL/borrows time-series | none (public) | 5m for protocol data, 1h for slug list |
+
+The dashboard's time-series chart calls DefiLlama via `/api/jobs/[id]/timeseries`, which resolves the slug from `job.protocol` (the name the user typed in the submit form). This works for ~3000 protocols DefiLlama tracks without any per-protocol code.
+
+## Optional per-protocol adapters
+
+The `web/src/lib/known-protocols/` directory is empty by default. Future per-protocol overlays (e.g. an Aave V3 subgraph adapter for live positions) drop in as:
+
+```
+web/src/lib/known-protocols/
+  aave-v3/
+    addresses.ts       (canonical mainnet addresses)
+    subgraph.ts        (The Graph queries — positions, liquidations)
+    adapter.ts         (wires into /api/jobs/[id]/positions+liquidations)
+  uniswap-v3/
+    …
+```
+
+These are opt-in — the dashboard works for any protocol without them.
+
+## Vercel Blob upload
+
+For ZIPs ≥ 3.5 MB ([`submit-form.tsx`](../web/src/app/submit/submit-form.tsx) threshold), the browser uploads directly to Vercel Blob via [`/api/upload-url`](../web/src/app/api/upload-url/route.ts), then submits the resulting URL to `/api/jobs`. Bypasses the 4.5 MB Hobby function body limit. Smaller files use multipart so local dev works without `BLOB_READ_WRITE_TOKEN`.
+
+[`evaluator.ts`](../web/src/lib/evaluator.ts) takes the selected `Parameter[]` and the per-contract `AbiEntry[]` and returns `{ values: EvaluatedValue[], notes: string[] }`.
 
 ### Archetype fast-path (lending → Aave V3)
 
@@ -182,28 +298,11 @@ For each `Parameter`, in order:
 4. **Bundled ABI fallback:** if the user's `contractAbis` entry has an empty ABI but the address is a known canonical (Aave V3 mainnet), use the bundled ABI from `known-abis/aave-v3.ts`.
 5. Anything else → `unsupported` with `"source pattern not recognized"`.
 
-Function arguments still aren't handled in the generic path — for non-Aave-V3 lending markets or other archetypes, parameters that need arguments will return `—` until either (a) Claude is asked to emit an explicit `args` field or (b) we add archetype fast-paths for that protocol family.
-
-## Known protocols
-
-[`web/src/lib/known-abis/aave-v3.ts`](../web/src/lib/known-abis/aave-v3.ts) ships:
-
-- **Canonical mainnet addresses** for `Pool`, `PoolAddressesProvider`, `PoolDataProvider`, `AaveOracle`, `ACLManager`.
-- **Minimal ABIs** — only the function fragments the evaluator calls (no full struct unpacking, no zero-volume getters).
-- **`aaveRoleForAddress(addr)`** — returns the role (`Pool` / `PoolDataProvider` / …) for a canonical address, or undefined.
-- **`knownAbiFor(addr)`** — returns the minimal ABI string array for the address (for use when the user uploaded source without compiled artifacts).
-
-Future archetype fast-paths (Uniswap V3, Compound V3, Morpho, Pendle) would live alongside as `known-abis/<protocol>.ts` + a matching `*-evaluator.ts`.
-
-## Multicall3
-
-[`web/src/lib/multicall.ts`](../web/src/lib/multicall.ts) wraps Multicall3 (`0xcA11bde05977b3631167028862bE2a173976CA11`) for batched read-only calls. Each `MulticallCall` carries its own `ethers.Interface`, target address, function name, and args. The helper encodes via `aggregate3` (per-call `allowFailure: true` by default) and decodes each return individually, returning a discriminated union `{ success: true, value } | { success: false, error }` — never throws on individual call reverts.
+Function arguments are now handled by the generic argument resolver (see step 4 above) — abstract args like `asset` / `pool` / `market` are enumerated by scanning ABIs for matching getters. Per-user args (`user`, `owner`, `borrower`) still need indexer infrastructure and surface as `unresolvable`.
 
 ## RPC layer
 
 [`rpc.ts`](../web/src/lib/rpc.ts) is a `Record<number, string>` of public endpoints. The submit form's chain dropdown is driven by [`chains.ts`](../web/src/lib/chains.ts) and the two lists must stay in sync — adding a chain means adding an entry to both.
-
-Defaults can be overridden by `DEFAULT_RPC_*` env vars (see `.env.example`), but the registry in `rpc.ts` is what the evaluator actually reads — the env-var override path isn't wired through to the runtime evaluator yet.
 
 ## What's not here
 

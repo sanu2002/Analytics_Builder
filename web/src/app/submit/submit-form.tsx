@@ -4,6 +4,7 @@ import { useRef, useState, type ChangeEvent, type DragEvent } from "react";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
 import { toast } from "sonner";
+import { upload } from "@vercel/blob/client";
 import {
   ArrowLeft,
   ArrowRight,
@@ -83,7 +84,40 @@ export function SubmitForm() {
     form.set("brandPrimary", brandPrimary);
     form.set("themeMode", themeMode);
     form.set("contracts", JSON.stringify(contracts));
-    if (bundle) form.set("bundle", bundle);
+
+    // Choose upload mode based on file size.
+    //   < 3.5 MB  → multipart POST to /api/jobs (works locally without
+    //               Vercel Blob; comfortably under the 4.5 MB function
+    //               body limit on Vercel Hobby).
+    //   >= 3.5 MB → direct upload to Vercel Blob, send only the URL.
+    const SMALL_UPLOAD_THRESHOLD = 3.5 * 1024 * 1024;
+    if (bundle && bundle.size < SMALL_UPLOAD_THRESHOLD) {
+      form.set("bundle", bundle);
+    } else if (bundle) {
+      try {
+        toast.info(`Uploading ${(bundle.size / 1024 / 1024).toFixed(1)} MB to blob storage…`);
+        const blob = await upload(bundle.name, bundle, {
+          access: "public",
+          handleUploadUrl: "/api/upload-url",
+        });
+        form.set("bundleUrl", blob.url);
+        form.set("bundleName", bundle.name);
+      } catch (err) {
+        const msg = (err as Error).message;
+        // The server returns 503 when BLOB_READ_WRITE_TOKEN is missing —
+        // fall back to multipart so local dev works without Blob setup.
+        if (/503|BLOB_READ_WRITE_TOKEN/.test(msg)) {
+          toast.warning(
+            "Vercel Blob not configured — uploading via multipart (may fail if > 4.5 MB on Vercel)."
+          );
+          form.set("bundle", bundle);
+        } else {
+          toast.error(`Blob upload failed: ${msg}`);
+          setSubmitting(false);
+          return;
+        }
+      }
+    }
 
     try {
       const res = await fetch("/api/jobs", {

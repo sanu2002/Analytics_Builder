@@ -26,6 +26,15 @@ import {
   Waves,
   Zap,
 } from "lucide-react";
+import {
+  ResponsiveContainer,
+  AreaChart,
+  Area,
+  XAxis,
+  YAxis,
+  Tooltip,
+  CartesianGrid,
+} from "recharts";
 import { cn } from "@/lib/utils";
 import { chainName, type JobRun } from "@/lib/mock-job";
 import type { Parameter, RiskSurface } from "@/lib/claude-pipeline";
@@ -89,30 +98,83 @@ type EvaluatedValue = {
   error?: string;
 };
 
+type ValuesResponse = { values: EvaluatedValue[]; notes?: string[] };
+
+type TimeSeriesResponse =
+  | {
+      kind: "ok";
+      slug: string;
+      name: string;
+      tvl: { date: number; value: number }[];
+      borrows: { date: number; value: number }[];
+    }
+  | { kind: "not_tracked"; reason: string; tvl: []; borrows: [] }
+  | { kind: "fetch_error"; reason: string; tvl: []; borrows: [] };
+
+type PositionUser = {
+  id: string;
+  totalCollateralUsd: number;
+  totalBorrowUsd: number;
+  healthFactor: number | null;
+};
+type PositionsResponse =
+  | { kind: "ok"; borrowers: PositionUser[]; suppliers: PositionUser[] }
+  | {
+      kind: "no_adapter" | "needs_api_key" | "not_applicable";
+      reason: string;
+      borrowers: [];
+      suppliers: [];
+    };
+
+type LiquidationEvent = {
+  id: string;
+  timestamp: number;
+  user: string;
+  liquidator: string;
+  collateralSymbol: string;
+  debtSymbol: string;
+  collateralAmountUsd: number;
+  debtToCoverUsd: number;
+  profitUsd: number;
+};
+type LiquidationsResponse =
+  | { kind: "ok"; liquidations: LiquidationEvent[]; rangeDays?: number }
+  | {
+      kind: "no_adapter" | "needs_api_key" | "not_applicable" | "graph_error";
+      reason: string;
+      liquidations: [];
+    };
+
 export function DashboardView({ job }: { job: JobRun }) {
   const [section, setSection] = useState<SectionId>("overview");
   const [chainFilter, setChainFilter] = useState<number | "all">("all");
+
   const [valuesById, setValuesById] = useState<Map<string, EvaluatedValue>>(
     new Map()
   );
+  const [valuesNotes, setValuesNotes] = useState<string[]>([]);
   const [valuesLoading, setValuesLoading] = useState(false);
   const [valuesError, setValuesError] = useState<string | null>(null);
+
+  const [timeseries, setTimeseries] = useState<TimeSeriesResponse | null>(null);
+  const [positions, setPositions] = useState<PositionsResponse | null>(null);
+  const [liquidations, setLiquidations] = useState<LiquidationsResponse | null>(null);
 
   useEffect(() => {
     if (!job.analysis) return;
     let cancelled = false;
     setValuesLoading(true);
     setValuesError(null);
+
     fetch(`/api/jobs/${job.id}/values`, { cache: "no-store" })
       .then(async (res) => {
-        if (!res.ok) {
-          throw new Error(`HTTP ${res.status}`);
-        }
-        const data = (await res.json()) as { values: EvaluatedValue[] };
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = (await res.json()) as ValuesResponse;
         if (cancelled) return;
         const map = new Map<string, EvaluatedValue>();
         for (const v of data.values) map.set(v.paramId, v);
         setValuesById(map);
+        setValuesNotes(data.notes ?? []);
       })
       .catch((err) => {
         if (!cancelled) setValuesError((err as Error).message);
@@ -120,6 +182,28 @@ export function DashboardView({ job }: { job: JobRun }) {
       .finally(() => {
         if (!cancelled) setValuesLoading(false);
       });
+
+    fetch(`/api/jobs/${job.id}/timeseries?days=90`, { cache: "no-store" })
+      .then((r) => r.json())
+      .then((d: TimeSeriesResponse) => {
+        if (!cancelled) setTimeseries(d);
+      })
+      .catch(() => {});
+
+    fetch(`/api/jobs/${job.id}/positions`, { cache: "no-store" })
+      .then((r) => r.json())
+      .then((d: PositionsResponse) => {
+        if (!cancelled) setPositions(d);
+      })
+      .catch(() => {});
+
+    fetch(`/api/jobs/${job.id}/liquidations?days=7`, { cache: "no-store" })
+      .then((r) => r.json())
+      .then((d: LiquidationsResponse) => {
+        if (!cancelled) setLiquidations(d);
+      })
+      .catch(() => {});
+
     return () => {
       cancelled = true;
     };
@@ -155,6 +239,7 @@ export function DashboardView({ job }: { job: JobRun }) {
               error={valuesError}
               valuesById={valuesById}
               total={selected.length}
+              notes={valuesNotes}
             />
 
             {section === "overview" && (
@@ -164,46 +249,38 @@ export function DashboardView({ job }: { job: JobRun }) {
                 chains={chains}
                 chainFilter={chainFilter}
                 setChainFilter={setChainFilter}
-                job={job}
                 valuesById={valuesById}
+                valuesLoading={valuesLoading}
+                timeseries={timeseries}
               />
             )}
             {section === "positions" && (
-              <SectionPlaceholder
-                title="Positions Monitor"
-                body="A sortable per-wallet table will render here once positions/balances are fetched on-chain. The schema is ready (Health Factor / Current PnL / Leverage Exposure) — wiring next."
-              />
+              <PositionsPanel data={positions} />
             )}
             {section === "liquidations" && (
-              <FilteredParams
-                title="Liquidations"
+              <LiquidationsPanel
+                data={liquidations}
                 params={selected.filter(
                   (p) =>
                     p.surface === "solvency" ||
                     /liquidat|bad.?debt|hf|health/i.test(p.name)
                 )}
                 valuesById={valuesById}
-                empty="No liquidation-related parameters in your current selection."
               />
             )}
-            {section === "risk" && <RiskExplorerSection params={selected} analysis={analysis} />}
+            {section === "risk" && (
+              <RiskExplorerSection params={selected} analysis={analysis} />
+            )}
             {section === "oracles" && (
               <FilteredParams
                 title="Oracles"
                 params={selected.filter((p) => p.surface === "oracle")}
                 valuesById={valuesById}
-                empty="No oracle parameters detected. If your protocol uses external price feeds, surface them in the Build Console parameter list."
+                empty="No oracle parameters in the current selection."
               />
             )}
             {section === "whales" && (
-              <FilteredParams
-                title="Whales / Concentration"
-                params={selected.filter((p) =>
-                  /top.?n|concentration|whale|hhi/i.test(p.name + p.description)
-                )}
-                valuesById={valuesById}
-                empty="No concentration metrics in your current selection. Top-N borrower / LP distribution typically requires event indexing."
-              />
+              <WhalesPanel data={positions} />
             )}
             {section === "alerts" && <AlertsSection params={selected} />}
           </div>
@@ -228,9 +305,7 @@ function PendingState({ job }: { job: JobRun }) {
           Build still running
         </h1>
         <p className="text-sm text-muted-foreground">
-          Claude hasn&apos;t finished analyzing this protocol yet. Open the build
-          console to watch progress; the dashboard will populate once
-          classification completes.
+          Classification hasn&apos;t finished. The dashboard populates once Claude returns.
         </p>
       </div>
     </div>
@@ -248,39 +323,18 @@ function TopBar({ job }: { job: JobRun }) {
           </span>
         </Link>
         <span className="rounded-md bg-lime-400/10 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-lime-300 ring-1 ring-lime-400/30">
-          Pro
+          Analytics
         </span>
       </div>
 
-      <nav className="hidden items-center gap-1 rounded-lg bg-muted/30 p-1 ring-1 ring-border md:flex">
-        {["Portfolio", "Earn", "Margin", "Trade", "Farm"].map((label) => (
-          <span
-            key={label}
-            className="cursor-default px-3 py-1.5 text-sm text-muted-foreground hover:text-foreground"
-          >
-            {label}
-          </span>
-        ))}
-        <span className="cursor-default rounded-md bg-foreground px-3 py-1.5 text-sm font-medium text-background">
-          Analytics
-        </span>
-      </nav>
-
       <div className="flex items-center gap-2">
-        <button
-          type="button"
-          className="hidden h-8 items-center rounded-md bg-gradient-to-r from-violet-500 to-fuchsia-500 px-3 text-sm font-medium text-white hover:opacity-90 sm:flex"
+        <Link
+          href={`/jobs/${job.id}`}
+          className="flex h-8 items-center gap-1.5 rounded-md border border-border bg-muted/30 px-3 text-xs hover:bg-muted/50"
         >
-          DEPOSIT
-        </button>
-        <button
-          type="button"
-          className="flex h-8 items-center gap-2 rounded-md border border-border bg-muted/30 px-3 text-xs hover:bg-muted/50"
-        >
-          <span className="size-2 rounded-full bg-muted-foreground" />
-          0x0031…968B
-          <ChevronDown className="size-3" />
-        </button>
+          <BookOpen className="size-3.5" />
+          Build console
+        </Link>
       </div>
     </header>
   );
@@ -320,16 +374,6 @@ function LeftRail({
           )}
         </button>
       ))}
-
-      <div className="mt-4 border-t border-border/60 pt-4">
-        <Link
-          href={`/jobs/${"current"}`}
-          className="flex items-center gap-2 rounded-md px-2.5 py-2 text-xs text-muted-foreground hover:bg-muted/20 hover:text-foreground"
-        >
-          <BookOpen className="size-3.5" />
-          Build console
-        </Link>
-      </div>
     </aside>
   );
 }
@@ -340,7 +384,7 @@ function ArchetypeHeader({ job }: { job: JobRun }) {
       <div className="flex items-center gap-2">
         <Sparkles className="size-3.5 text-lime-300" />
         <span className="text-[10px] font-medium uppercase tracking-wide text-muted-foreground">
-          Generated dashboard · {job.id}
+          {job.id}
         </span>
       </div>
       <h1 className="font-heading text-2xl font-semibold capitalize tracking-tight">
@@ -355,17 +399,19 @@ function DataSourceBanner({
   error,
   valuesById,
   total,
+  notes,
 }: {
   loading: boolean;
   error: string | null;
   valuesById: Map<string, EvaluatedValue>;
   total: number;
+  notes: string[];
 }) {
   if (loading) {
     return (
       <div className="flex items-center gap-2 rounded-lg border border-cyan-400/30 bg-cyan-400/5 px-3 py-2 text-xs text-cyan-200/90">
         <Activity className="size-3.5 shrink-0 animate-pulse text-cyan-300" />
-        <span>Reading on-chain values via public RPC + ethers.js v6…</span>
+        <span>Resolving ABIs and running multicall…</span>
       </div>
     );
   }
@@ -373,7 +419,7 @@ function DataSourceBanner({
     return (
       <div className="flex items-start gap-2 rounded-lg border border-rose-400/30 bg-rose-400/5 px-3 py-2 text-xs text-rose-200/90">
         <Info className="mt-0.5 size-3.5 shrink-0 text-rose-300" />
-        <span>Couldn&apos;t fetch on-chain values: {error}</span>
+        <span>{error}</span>
       </div>
     );
   }
@@ -384,16 +430,33 @@ function DataSourceBanner({
     (v) => v.formatted === "needs indexer"
   ).length;
   return (
-    <div className="flex items-start gap-2 rounded-lg border border-lime-400/30 bg-lime-400/5 px-3 py-2 text-xs text-lime-200/90">
-      <Info className="mt-0.5 size-3.5 shrink-0 text-lime-300" />
-      <span>
-        <span className="text-lime-300">{live}</span> of {total} parameters reading live via public RPC + ethers.js
-        {indexer > 0 && (
-          <>
-            {" "}· <span className="text-orange-300">{indexer}</span> need event indexing (not wired)
-          </>
-        )}
-      </span>
+    <div className="flex flex-col gap-1 rounded-lg border border-lime-400/30 bg-lime-400/5 px-3 py-2 text-xs text-lime-200/90">
+      <div className="flex items-start gap-2">
+        <Info className="mt-0.5 size-3.5 shrink-0 text-lime-300" />
+        <span>
+          <span className="text-lime-300">{live}</span> of {total} live via multicall3
+          {indexer > 0 && (
+            <>
+              {" "}
+              · <span className="text-orange-300">{indexer}</span> need indexer
+            </>
+          )}
+        </span>
+      </div>
+      {notes.length > 0 && (
+        <details className="ml-5 text-[11px] text-muted-foreground">
+          <summary className="cursor-pointer hover:text-foreground">
+            {notes.length} note{notes.length === 1 ? "" : "s"}
+          </summary>
+          <ul className="mt-1 space-y-0.5">
+            {notes.map((n, i) => (
+              <li key={i} className="font-mono">
+                {n}
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
     </div>
   );
 }
@@ -404,44 +467,42 @@ function OverviewSection({
   chains,
   chainFilter,
   setChainFilter,
-  job,
   valuesById,
+  valuesLoading,
+  timeseries,
 }: {
   params: Parameter[];
   analysis: NonNullable<JobRun["analysis"]>;
   chains: number[];
   chainFilter: number | "all";
   setChainFilter: (c: number | "all") => void;
-  job: JobRun;
   valuesById: Map<string, EvaluatedValue>;
+  valuesLoading: boolean;
+  timeseries: TimeSeriesResponse | null;
 }) {
   if (params.length === 0) {
     return (
-      <SectionPlaceholder
+      <EmptyState
         title="No parameters selected"
-        body="Open the build console and select at least one parameter to surface here."
+        body="Open the build console and select at least one parameter."
       />
     );
   }
-
   return (
     <>
-      <ChainFilter
-        chains={chains}
-        active={chainFilter}
-        setActive={setChainFilter}
+      <ChainFilter chains={chains} active={chainFilter} setActive={setChainFilter} />
+      <KpiGrid
+        params={params.slice(0, 8)}
+        valuesById={valuesById}
+        loading={valuesLoading}
       />
-
-      <KpiGrid params={params.slice(0, 8)} valuesById={valuesById} />
-
+      {timeseries && timeseries.kind === "ok" && timeseries.tvl.length > 0 && (
+        <TimeSeriesPanel data={timeseries} />
+      )}
       {params.length > 8 && (
         <SecondaryParams params={params.slice(8)} valuesById={valuesById} />
       )}
-
       <RiskSummaryCard analysis={analysis} />
-
-      <PositionsMonitorPlaceholder job={job} />
-
       {analysis.open_questions.length > 0 && (
         <OpenQuestionsCard questions={analysis.open_questions} />
       )}
@@ -471,7 +532,7 @@ function ChainFilter({
             : "bg-muted/30 text-muted-foreground ring-border hover:text-foreground"
         )}
       >
-        All Chains
+        All chains
       </button>
       {chains.map((c) => (
         <button
@@ -495,14 +556,21 @@ function ChainFilter({
 function KpiGrid({
   params,
   valuesById,
+  loading,
 }: {
   params: Parameter[];
   valuesById: Map<string, EvaluatedValue>;
+  loading?: boolean;
 }) {
   return (
     <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
       {params.map((p) => (
-        <KpiTile key={p.id} param={p} value={valuesById.get(p.id)} />
+        <KpiTile
+          key={p.id}
+          param={p}
+          value={valuesById.get(p.id)}
+          loading={loading && !valuesById.has(p.id)}
+        />
       ))}
     </div>
   );
@@ -520,22 +588,21 @@ const ICON_BY_SURFACE: Record<RiskSurface, React.ComponentType<{ className?: str
 function KpiTile({
   param,
   value,
+  loading,
 }: {
   param: Parameter;
   value?: EvaluatedValue;
+  loading?: boolean;
 }) {
   const Icon = ICON_BY_SURFACE[param.surface];
   const isLive =
     value &&
-    (value.source === "rpc" ||
-      value.source === "rpc_call" ||
-      value.source === "metadata");
-  const display =
-    value?.formatted && value.formatted !== "—" ? value.formatted : "—";
+    (value.source === "rpc" || value.source === "rpc_call" || value.source === "metadata");
+  const display = value?.formatted && value.formatted !== "—" ? value.formatted : "—";
   return (
     <div
       className="group relative flex flex-col gap-2 rounded-xl bg-card p-4 ring-1 ring-foreground/10 transition-colors hover:ring-foreground/20"
-      title={param.description}
+      title={value?.error ?? param.description}
     >
       <div className="flex items-center justify-between gap-2">
         <span className="line-clamp-1 text-[10px] font-medium uppercase tracking-wide text-muted-foreground">
@@ -544,16 +611,19 @@ function KpiTile({
         <Icon className={cn("size-3.5 shrink-0", SURFACE_ACCENT[param.surface])} />
       </div>
       <div className="flex items-baseline gap-1">
-        <span
-          className={cn(
-            "font-heading text-2xl font-semibold tracking-tight",
-            isLive ? "text-foreground" : "text-foreground/40"
-          )}
-          title={typeof value?.value === "string" ? value.value : undefined}
-        >
-          {display}
-        </span>
-        {isLive ? null : (
+        {loading ? (
+          <div className="h-7 w-24 animate-pulse rounded bg-foreground/10" />
+        ) : (
+          <span
+            className={cn(
+              "font-heading text-2xl font-semibold tracking-tight",
+              isLive ? "text-foreground" : "text-foreground/40"
+            )}
+          >
+            {display}
+          </span>
+        )}
+        {!loading && !isLive && (
           <span className="text-xs text-muted-foreground">{param.unit}</span>
         )}
       </div>
@@ -561,7 +631,7 @@ function KpiTile({
         <span className="line-clamp-1 font-mono text-[10px] text-muted-foreground/80">
           {param.source}
         </span>
-        <span className="flex items-center gap-1 text-[10px] text-muted-foreground/70">
+        <span className="flex flex-wrap items-center gap-1 text-[10px] text-muted-foreground/70">
           <span
             className={cn(
               "inline-block rounded px-1 py-0.5",
@@ -611,7 +681,7 @@ function SecondaryParams({
             <div
               key={p.id}
               className="flex items-start gap-2 rounded-md bg-muted/20 p-2.5 text-xs ring-1 ring-border"
-              title={p.description}
+              title={v?.error ?? p.description}
             >
               <span
                 className={cn(
@@ -641,111 +711,275 @@ function SecondaryParams({
   );
 }
 
-function RiskSummaryCard({
-  analysis,
+function TimeSeriesPanel({
+  data,
 }: {
-  analysis: NonNullable<JobRun["analysis"]>;
+  data: Extract<TimeSeriesResponse, { kind: "ok" }>;
 }) {
+  const chartData = data.tvl.map((p, i) => ({
+    date: p.date,
+    label: new Date(p.date * 1000).toISOString().slice(0, 10),
+    tvl: p.value,
+    borrows: data.borrows[i]?.value ?? null,
+  }));
+  const last = chartData[chartData.length - 1];
   return (
     <section className="flex flex-col gap-3 rounded-xl bg-card p-5 ring-1 ring-foreground/10">
-      <header className="flex items-center gap-2">
-        <ShieldAlert className="size-4 text-rose-300" />
-        <h2 className="font-heading text-base font-medium">Risk surface</h2>
-        <span className="ml-auto rounded-full bg-lime-400/15 px-2.5 py-0.5 text-[10px] font-medium text-lime-300 ring-1 ring-lime-400/30">
-          confidence {analysis.confidence.toFixed(2)}
-        </span>
+      <header className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-col gap-0.5">
+          <h2 className="font-heading text-sm font-medium">TVL · 90d</h2>
+          <span className="text-[11px] text-muted-foreground">
+            DefiLlama · {data.name}
+          </span>
+        </div>
+        {last && (
+          <div className="flex items-baseline gap-1.5">
+            <span className="font-heading text-xl font-semibold tracking-tight">
+              {formatUsdShort(last.tvl)}
+            </span>
+            <span className="text-[11px] text-muted-foreground">current</span>
+          </div>
+        )}
       </header>
-      <p className="text-sm leading-6 text-foreground/90">
-        {analysis.risk_summary}
-      </p>
+      <div className="h-56 w-full">
+        <ResponsiveContainer width="100%" height="100%">
+          <AreaChart data={chartData} margin={{ top: 10, right: 12, bottom: 0, left: 0 }}>
+            <defs>
+              <linearGradient id="tvlFill" x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0%" stopColor="rgb(163 230 53)" stopOpacity={0.4} />
+                <stop offset="100%" stopColor="rgb(163 230 53)" stopOpacity={0} />
+              </linearGradient>
+            </defs>
+            <CartesianGrid strokeDasharray="3 3" stroke="rgb(255 255 255 / 0.04)" />
+            <XAxis
+              dataKey="label"
+              tick={{ fill: "rgb(255 255 255 / 0.5)", fontSize: 10 }}
+              tickLine={false}
+              axisLine={false}
+              interval={Math.max(0, Math.floor(chartData.length / 6))}
+            />
+            <YAxis
+              tickFormatter={formatUsdShort}
+              tick={{ fill: "rgb(255 255 255 / 0.5)", fontSize: 10 }}
+              tickLine={false}
+              axisLine={false}
+              width={50}
+            />
+            <Tooltip
+              contentStyle={{
+                background: "rgb(20 20 20 / 0.95)",
+                border: "1px solid rgb(255 255 255 / 0.1)",
+                borderRadius: 8,
+                fontSize: 11,
+              }}
+              labelStyle={{ color: "rgb(255 255 255 / 0.7)" }}
+              formatter={(v) => formatUsdShort(typeof v === "number" ? v : Number(v))}
+            />
+            <Area
+              type="monotone"
+              dataKey="tvl"
+              stroke="rgb(163 230 53)"
+              strokeWidth={1.5}
+              fill="url(#tvlFill)"
+            />
+          </AreaChart>
+        </ResponsiveContainer>
+      </div>
     </section>
   );
 }
 
-function PositionsMonitorPlaceholder({ job }: { job: JobRun }) {
+function PositionsPanel({ data }: { data: PositionsResponse | null }) {
+  if (data === null) {
+    return <PanelLoader title="Positions Monitor" />;
+  }
+  if (data.kind !== "ok") {
+    return (
+      <EmptyState
+        title="Positions Monitor"
+        body={data.reason}
+        kind={data.kind === "needs_api_key" ? "config" : "info"}
+      />
+    );
+  }
+  if (data.borrowers.length === 0) {
+    return (
+      <EmptyState
+        title="Positions Monitor"
+        body="No borrowers returned by the configured adapter."
+      />
+    );
+  }
   return (
     <section className="flex flex-col gap-3 rounded-xl bg-card p-5 ring-1 ring-foreground/10">
       <header className="flex flex-wrap items-center justify-between gap-2">
-        <h2 className="font-heading text-base font-medium">
-          Positions Monitor
-        </h2>
-        <div className="flex items-center gap-1 rounded-lg bg-muted/30 p-1 ring-1 ring-border">
-          {["Health Factor", "Current PnL", "Leverage Exposure"].map(
-            (tab, i) => (
-              <span
-                key={tab}
-                className={cn(
-                  "cursor-default rounded-md px-2.5 py-1 text-xs",
-                  i === 0
-                    ? "bg-foreground text-background"
-                    : "text-muted-foreground"
-                )}
-              >
-                {tab}
-              </span>
-            )
-          )}
+        <div className="flex flex-col gap-0.5">
+          <h2 className="font-heading text-base font-medium">Positions Monitor</h2>
+          <span className="text-[11px] text-muted-foreground">
+            Top {data.borrowers.length} borrowers by USD debt
+          </span>
         </div>
       </header>
-      <div className="overflow-hidden rounded-lg ring-1 ring-border">
+      <div className="overflow-x-auto rounded-lg ring-1 ring-border">
         <table className="w-full text-xs">
           <thead className="bg-muted/30 text-[10px] uppercase tracking-wide text-muted-foreground">
             <tr>
               <th className="px-3 py-2 text-left">#</th>
               <th className="px-3 py-2 text-left">Wallet</th>
-              <th className="px-3 py-2 text-left">Chain</th>
-              <th className="px-3 py-2 text-left">Health Factor</th>
-              <th className="px-3 py-2 text-left">Total Debt</th>
-              <th className="px-3 py-2 text-left">Status</th>
+              <th className="px-3 py-2 text-right">Collateral</th>
+              <th className="px-3 py-2 text-right">Debt</th>
+              <th className="px-3 py-2 text-right">HF</th>
             </tr>
           </thead>
           <tbody>
-            {job.source.contracts.slice(0, 1).map((c, i) => (
-              <tr key={i} className="border-t border-border">
-                <td className="px-3 py-3 text-muted-foreground">{i + 1}</td>
-                <td className="px-3 py-3 font-mono text-muted-foreground">
-                  {shortAddress(c.address)}
+            {data.borrowers.map((u, i) => (
+              <tr key={u.id} className="border-t border-border">
+                <td className="px-3 py-2 text-muted-foreground">{i + 1}</td>
+                <td className="px-3 py-2 font-mono">{shortAddress(u.id)}</td>
+                <td className="px-3 py-2 text-right font-mono">
+                  {formatUsdShort(u.totalCollateralUsd)}
                 </td>
-                <td className="px-3 py-3">
-                  <span className="rounded-md bg-muted/40 px-2 py-0.5 text-[10px] text-muted-foreground ring-1 ring-border">
-                    {chainName(c.chainId)}
-                  </span>
+                <td className="px-3 py-2 text-right font-mono">
+                  {formatUsdShort(u.totalBorrowUsd)}
                 </td>
-                <td className="px-3 py-3 text-foreground/40">—</td>
-                <td className="px-3 py-3 text-foreground/40">—</td>
-                <td className="px-3 py-3">
-                  <span className="rounded-full bg-muted/40 px-2 py-0.5 text-[10px] text-muted-foreground ring-1 ring-border">
-                    awaiting wiring
-                  </span>
+                <td className="px-3 py-2 text-right font-mono">
+                  {u.healthFactor != null ? u.healthFactor.toFixed(2) : "—"}
                 </td>
               </tr>
             ))}
           </tbody>
         </table>
       </div>
-      <footer className="flex items-center justify-between text-[10px] text-muted-foreground">
-        <span>
-          Click any row to expand · Sorted by Health Factor ascending
-        </span>
-        <div className="flex items-center gap-2">
-          <Legend color="bg-rose-400" label="Liquidatable" />
-          <Legend color="bg-orange-400" label="Critical" />
-          <Legend color="bg-cyan-400" label="Track" />
-          <Legend color="bg-violet-400" label="LP" />
-          <Legend color="bg-lime-400" label="aToken" />
-          <Legend color="bg-foreground" label="Cash" />
-        </div>
-      </footer>
     </section>
   );
 }
 
-function Legend({ color, label }: { color: string; label: string }) {
+function WhalesPanel({ data }: { data: PositionsResponse | null }) {
+  if (data === null) return <PanelLoader title="Whales" />;
+  if (data.kind !== "ok") {
+    return (
+      <EmptyState
+        title="Whales"
+        body={data.reason}
+        kind={data.kind === "needs_api_key" ? "config" : "info"}
+      />
+    );
+  }
+  if (data.suppliers.length === 0) {
+    return <EmptyState title="Whales" body="No suppliers returned by adapter." />;
+  }
   return (
-    <span className="flex items-center gap-1">
-      <span className={cn("size-1.5 rounded-full", color)} />
-      {label}
-    </span>
+    <section className="flex flex-col gap-3 rounded-xl bg-card p-5 ring-1 ring-foreground/10">
+      <header className="flex flex-col gap-0.5">
+        <h2 className="font-heading text-base font-medium">Whales</h2>
+        <span className="text-[11px] text-muted-foreground">
+          Top {data.suppliers.length} by USD supplied
+        </span>
+      </header>
+      <div className="overflow-x-auto rounded-lg ring-1 ring-border">
+        <table className="w-full text-xs">
+          <thead className="bg-muted/30 text-[10px] uppercase tracking-wide text-muted-foreground">
+            <tr>
+              <th className="px-3 py-2 text-left">#</th>
+              <th className="px-3 py-2 text-left">Wallet</th>
+              <th className="px-3 py-2 text-right">Supplied</th>
+              <th className="px-3 py-2 text-right">Borrowed</th>
+            </tr>
+          </thead>
+          <tbody>
+            {data.suppliers.map((u, i) => (
+              <tr key={u.id} className="border-t border-border">
+                <td className="px-3 py-2 text-muted-foreground">{i + 1}</td>
+                <td className="px-3 py-2 font-mono">{shortAddress(u.id)}</td>
+                <td className="px-3 py-2 text-right font-mono">
+                  {formatUsdShort(u.totalCollateralUsd)}
+                </td>
+                <td className="px-3 py-2 text-right font-mono">
+                  {formatUsdShort(u.totalBorrowUsd)}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </section>
+  );
+}
+
+function LiquidationsPanel({
+  data,
+  params,
+  valuesById,
+}: {
+  data: LiquidationsResponse | null;
+  params: Parameter[];
+  valuesById: Map<string, EvaluatedValue>;
+}) {
+  return (
+    <div className="flex flex-col gap-4">
+      {params.length > 0 && <KpiGrid params={params} valuesById={valuesById} />}
+      {data === null ? (
+        <PanelLoader title="Recent liquidations" />
+      ) : data.kind !== "ok" ? (
+        <EmptyState
+          title="Recent liquidations"
+          body={data.reason}
+          kind={data.kind === "needs_api_key" ? "config" : "info"}
+        />
+      ) : data.liquidations.length === 0 ? (
+        <EmptyState
+          title="Recent liquidations"
+          body={`No liquidations in the last ${data.rangeDays ?? 7} days.`}
+        />
+      ) : (
+        <section className="flex flex-col gap-3 rounded-xl bg-card p-5 ring-1 ring-foreground/10">
+          <header className="flex flex-col gap-0.5">
+            <h2 className="font-heading text-base font-medium">Recent liquidations</h2>
+            <span className="text-[11px] text-muted-foreground">
+              Last {data.rangeDays ?? 7}d · {data.liquidations.length} events
+            </span>
+          </header>
+          <div className="overflow-x-auto rounded-lg ring-1 ring-border">
+            <table className="w-full text-xs">
+              <thead className="bg-muted/30 text-[10px] uppercase tracking-wide text-muted-foreground">
+                <tr>
+                  <th className="px-3 py-2 text-left">When</th>
+                  <th className="px-3 py-2 text-left">User</th>
+                  <th className="px-3 py-2 text-left">Collateral</th>
+                  <th className="px-3 py-2 text-left">Debt</th>
+                  <th className="px-3 py-2 text-right">Size</th>
+                  <th className="px-3 py-2 text-right">Profit</th>
+                </tr>
+              </thead>
+              <tbody>
+                {data.liquidations.map((l) => (
+                  <tr key={l.id} className="border-t border-border">
+                    <td className="px-3 py-2 text-muted-foreground">
+                      {relativeTime(l.timestamp)}
+                    </td>
+                    <td className="px-3 py-2 font-mono">{shortAddress(l.user)}</td>
+                    <td className="px-3 py-2">{l.collateralSymbol}</td>
+                    <td className="px-3 py-2">{l.debtSymbol}</td>
+                    <td className="px-3 py-2 text-right font-mono">
+                      {formatUsdShort(l.collateralAmountUsd)}
+                    </td>
+                    <td
+                      className={cn(
+                        "px-3 py-2 text-right font-mono",
+                        l.profitUsd >= 0 ? "text-lime-300" : "text-rose-300"
+                      )}
+                    >
+                      {l.profitUsd >= 0 ? "+" : ""}
+                      {formatUsdShort(l.profitUsd)}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
+    </div>
   );
 }
 
@@ -761,12 +995,31 @@ function FilteredParams({
   empty: string;
 }) {
   if (params.length === 0) {
-    return <SectionPlaceholder title={title} body={empty} />;
+    return <EmptyState title={title} body={empty} />;
   }
   return (
     <section className="flex flex-col gap-3">
       <h2 className="font-heading text-base font-medium">{title}</h2>
       <KpiGrid params={params} valuesById={valuesById} />
+    </section>
+  );
+}
+
+function RiskSummaryCard({
+  analysis,
+}: {
+  analysis: NonNullable<JobRun["analysis"]>;
+}) {
+  return (
+    <section className="flex flex-col gap-3 rounded-xl bg-card p-5 ring-1 ring-foreground/10">
+      <header className="flex items-center gap-2">
+        <ShieldAlert className="size-4 text-rose-300" />
+        <h2 className="font-heading text-base font-medium">Risk surface</h2>
+        <span className="ml-auto rounded-full bg-lime-400/15 px-2.5 py-0.5 text-[10px] font-medium text-lime-300 ring-1 ring-lime-400/30">
+          confidence {analysis.confidence.toFixed(2)}
+        </span>
+      </header>
+      <p className="text-sm leading-6 text-foreground/90">{analysis.risk_summary}</p>
     </section>
   );
 }
@@ -845,21 +1098,13 @@ function AlertsSection({ params }: { params: Parameter[] }) {
     cadence: p.cadence,
   }));
   if (alerts.length === 0) {
-    return (
-      <SectionPlaceholder
-        title="No alerts configured"
-        body="Once parameters are wired live, default thresholds will be derived from the contract state."
-      />
-    );
+    return <EmptyState title="Alerts" body="No parameters available to alert on." />;
   }
   return (
     <section className="flex flex-col gap-3 rounded-xl bg-card p-5 ring-1 ring-foreground/10">
       <header className="flex items-center gap-2">
         <Zap className="size-4 text-lime-300" />
         <h2 className="font-heading text-base font-medium">Default alerts</h2>
-        <span className="ml-auto text-xs text-muted-foreground">
-          derived from your fetch plan
-        </span>
       </header>
       <ul className="flex flex-col gap-2">
         {alerts.map((a) => (
@@ -911,11 +1156,41 @@ function OpenQuestionsCard({ questions }: { questions: string[] }) {
   );
 }
 
-function SectionPlaceholder({ title, body }: { title: string; body: string }) {
+function EmptyState({
+  title,
+  body,
+  kind = "info",
+}: {
+  title: string;
+  body: string;
+  kind?: "info" | "config";
+}) {
+  const accent =
+    kind === "config"
+      ? "border-amber-400/30 bg-amber-400/5"
+      : "border-border bg-card";
   return (
-    <section className="flex flex-col gap-2 rounded-xl bg-card p-6 ring-1 ring-foreground/10">
+    <section
+      className={cn(
+        "flex flex-col gap-2 rounded-xl p-6 ring-1 ring-foreground/10",
+        accent
+      )}
+    >
       <h2 className="font-heading text-base font-medium">{title}</h2>
       <p className="text-sm leading-6 text-muted-foreground">{body}</p>
+    </section>
+  );
+}
+
+function PanelLoader({ title }: { title: string }) {
+  return (
+    <section className="flex flex-col gap-3 rounded-xl bg-card p-5 ring-1 ring-foreground/10">
+      <h2 className="font-heading text-base font-medium">{title}</h2>
+      <div className="space-y-2">
+        <div className="h-4 w-1/2 animate-pulse rounded bg-foreground/10" />
+        <div className="h-4 w-2/3 animate-pulse rounded bg-foreground/10" />
+        <div className="h-4 w-1/3 animate-pulse rounded bg-foreground/10" />
+      </div>
     </section>
   );
 }
@@ -931,9 +1206,24 @@ function countBySection(params: Parameter[]): Record<SectionId, number> {
     ).length,
     risk: params.length,
     oracles: params.filter((p) => p.surface === "oracle").length,
-    whales: params.filter((p) =>
-      /top.?n|concentration|whale|hhi/i.test(p.name + p.description)
-    ).length,
+    whales: 0,
     alerts: Math.min(params.length, 6),
   };
+}
+
+function formatUsdShort(v: number): string {
+  if (!Number.isFinite(v)) return "—";
+  const abs = Math.abs(v);
+  if (abs >= 1e9) return `$${(v / 1e9).toFixed(2)}B`;
+  if (abs >= 1e6) return `$${(v / 1e6).toFixed(2)}M`;
+  if (abs >= 1e3) return `$${(v / 1e3).toFixed(2)}K`;
+  return `$${v.toFixed(2)}`;
+}
+
+function relativeTime(unixSec: number): string {
+  const delta = Date.now() / 1000 - unixSec;
+  if (delta < 60) return `${Math.floor(delta)}s ago`;
+  if (delta < 3600) return `${Math.floor(delta / 60)}m ago`;
+  if (delta < 86400) return `${Math.floor(delta / 3600)}h ago`;
+  return `${Math.floor(delta / 86400)}d ago`;
 }

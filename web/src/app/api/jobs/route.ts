@@ -121,6 +121,15 @@ export async function POST(req: Request) {
   const description = String(form.get("description") ?? "").trim();
   const contractsJson = String(form.get("contracts") ?? "[]");
   const brandMode = String(form.get("brandMode") ?? "skip");
+
+  // Two upload modes:
+  //   1. `bundleUrl` — the client already uploaded the ZIP to Vercel Blob
+  //      via /api/upload-url and is just passing the resulting URL.
+  //      This bypasses the 4.5 MB serverless function body limit.
+  //   2. `bundle` — classic multipart File upload. Works for small bundles
+  //      and as a fallback when Vercel Blob is not configured.
+  const bundleUrl = String(form.get("bundleUrl") ?? "").trim();
+  const bundleNameOverride = String(form.get("bundleName") ?? "").trim();
   const bundle = form.get("bundle");
 
   if (!protocol) {
@@ -146,25 +155,60 @@ export async function POST(req: Request) {
     );
   }
 
-  if (!(bundle instanceof File) || bundle.size === 0) {
-    return NextResponse.json(
-      { error: "Project source (.zip / .sol / .vy) is required" },
-      { status: 400 }
-    );
-  }
-
+  // Resolve the bundle bytes: blob URL takes priority, then multipart File.
   let bundleBuffer: Buffer;
-  try {
-    bundleBuffer = Buffer.from(await bundle.arrayBuffer());
-  } catch (err) {
+  let bundleName: string;
+  let bundleSize: number;
+
+  if (bundleUrl) {
+    // Mode 1: client uploaded to Vercel Blob, we fetch from the CDN URL.
+    try {
+      const blobRes = await fetch(bundleUrl);
+      if (!blobRes.ok) {
+        return NextResponse.json(
+          { error: `Failed to fetch bundle from blob (HTTP ${blobRes.status})` },
+          { status: 400 }
+        );
+      }
+      bundleBuffer = Buffer.from(await blobRes.arrayBuffer());
+      bundleSize = bundleBuffer.length;
+      bundleName =
+        bundleNameOverride ||
+        (() => {
+          try {
+            const u = new URL(bundleUrl);
+            return u.pathname.split("/").pop() || "bundle.zip";
+          } catch {
+            return "bundle.zip";
+          }
+        })();
+    } catch (err) {
+      return NextResponse.json(
+        { error: `Failed to fetch bundle from blob: ${(err as Error).message}` },
+        { status: 400 }
+      );
+    }
+  } else if (bundle instanceof File && bundle.size > 0) {
+    // Mode 2: classic multipart upload.
+    try {
+      bundleBuffer = Buffer.from(await bundle.arrayBuffer());
+      bundleSize = bundle.size;
+      bundleName = bundle.name;
+    } catch (err) {
+      return NextResponse.json(
+        { error: `Failed to read upload: ${(err as Error).message}` },
+        { status: 400 }
+      );
+    }
+  } else {
     return NextResponse.json(
-      { error: `Failed to read upload: ${(err as Error).message}` },
+      { error: "Project source (.zip / .sol / .vy) is required — upload via Blob or multipart" },
       { status: 400 }
     );
   }
 
-  const isZip = isZipFilename(bundle.name) || looksLikeZipBytes(bundleBuffer);
-  const isSource = !isZip && isSourceFilename(bundle.name);
+  const isZip = isZipFilename(bundleName) || looksLikeZipBytes(bundleBuffer);
+  const isSource = !isZip && isSourceFilename(bundleName);
 
   if (!isZip && !isSource) {
     return NextResponse.json(
@@ -199,7 +243,7 @@ export async function POST(req: Request) {
       sources: 1,
       layout: "single-source",
       files: 1,
-      totalUncompressedBytes: bundle.size,
+      totalUncompressedBytes: bundleSize,
     };
   }
 
@@ -220,8 +264,8 @@ export async function POST(req: Request) {
     abiCount: scan.abis,
     sourceCount: scan.sources,
     layout: scan.layout,
-    bundleName: bundle.name,
-    bundleSize: bundle.size,
+    bundleName,
+    bundleSize,
     bundleBuffer,
   });
 
@@ -230,7 +274,8 @@ export async function POST(req: Request) {
     id,
     protocol,
     contracts: contracts.length,
-    bundle: { name: bundle.name, size: bundle.size },
+    bundle: { name: bundleName, size: bundleSize },
+    uploadMode: bundleUrl ? "blob" : "multipart",
     scan,
   });
 

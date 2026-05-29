@@ -5,6 +5,28 @@ All notable changes to this project are documented here. The format is based on 
 ## [Unreleased]
 
 ### Added
+- **Protocol-agnostic generic evaluator** — no protocol hardcoding anywhere.
+  - [`source-parser.ts`](web/src/lib/source-parser.ts) parses Claude-emitted `source` strings (`Contract.fn(args).path`) into a structured AST. Handles bare calls, casts (`IERC20(addr).fn()`), zero-arg / literal-arg / abstract-arg, struct-field paths, and `at 0x…` address hints.
+  - [`arg-resolver.ts`](web/src/lib/arg-resolver.ts) resolves abstract args like `asset`, `pool`, `market`, `vault` by scanning every contract's ABI for enumeration getters (`getReservesList`, `allMarkets`, `getPools`, …). Returns address arrays, supports both `address[]` and `tuple[]` return shapes.
+  - [`generic-evaluator.ts`](web/src/lib/generic-evaluator.ts) orchestrates: ABI discovery → parse → resolve args → multicall3 batch → aggregate. Aggregation kind (single / sum / weighted-avg / list) is inferred from the parameter's name/description/unit — no per-protocol rules.
+  - [`external/etherscan.ts`](web/src/lib/external/etherscan.ts) fetches verified ABIs at runtime for any contract on any Etherscan-supported chain. Cached 24h per (chainId, address). Solves the "uploaded ZIP has 0 ABIs" problem **for every verified protocol** — not just Aave.
+  - [`external/defillama.ts`](web/src/lib/external/defillama.ts) resolves a user-typed protocol name (e.g. "Aave V3", "Uniswap V3", "Morpho") to a DefiLlama slug, then pulls TVL + borrows time-series. Works for ~3000 protocols out of the box, no protocol-specific code.
+- **Vercel Blob direct upload** for ZIPs > 3.5 MB, bypassing the 4.5 MB Hobby function body limit. New `/api/upload-url` route mints a one-time client token; the browser PUTs directly to Blob storage; `/api/jobs` accepts either `bundleUrl` (Blob mode) or `bundle` (multipart fallback). Locally, files < 3.5 MB still use multipart so no Vercel Blob setup is required for dev.
+- **Professional dashboard** ([`dashboard-view.tsx`](web/src/app/dashboard/[id]/dashboard-view.tsx)):
+  - Real TVL time-series chart in Overview (recharts area chart, DefiLlama-backed, hidden when the protocol isn't tracked).
+  - Positions Monitor + Whales panels backed by `/api/jobs/[id]/positions` (renders honest "no adapter registered" when per-protocol subgraph adapter isn't installed).
+  - Liquidations panel backed by `/api/jobs/[id]/liquidations` with real event table + KPI tiles for liquidation-related parameters.
+  - Loading skeletons replacing the previous "—" placeholder text; clear `EmptyState` component for adapter-missing / config-missing cases.
+  - Removed all placeholder prose ("awaiting wiring", "Click any row to expand", fake legend) — every visible element is now backed by real data or a clear, honest empty state.
+
+### Changed
+- **`evaluator.ts` is now a thin dispatcher** to `generic-evaluator.ts` — no archetype-specific code, no canonical-address detection. The Aave V3 reference implementation (`lending-evaluator.ts`, `known-abis/aave-v3.ts`, `known-protocols/aave-v3/`) was deleted; everything now flows through the generic engine.
+- **Chains** re-expanded from Ethereum-only to **Ethereum / Base / Polygon mainnets + Sepolia + Base Sepolia** for new-protocol testnet deploys ([chains.ts](web/src/lib/chains.ts), [rpc.ts](web/src/lib/rpc.ts)).
+- **`/api/jobs/[id]/values`** returns `{ values, notes }` — notes surface missing-ABI / Etherscan-not-configured reasons to the dashboard banner, so the user can see *why* a tile is `—`.
+- **`/api/jobs/[id]/timeseries`** is now generic: resolves DefiLlama by the user-typed protocol name; works for any tracked protocol.
+- **`/api/jobs/[id]/positions`** + **`/liquidations`** return `kind: "no_adapter"` with a clear reason — to be wired by future per-protocol adapters under `web/src/lib/known-protocols/<name>/`.
+
+### Added (earlier in this release)
 - **Live Aave V3 dashboard end-to-end on Ethereum mainnet** ([`lending-evaluator.ts`](web/src/lib/lending-evaluator.ts), [`known-abis/aave-v3.ts`](web/src/lib/known-abis/aave-v3.ts), [`multicall.ts`](web/src/lib/multicall.ts)).
   - Bundled minimal ABIs for Aave V3 canonical mainnet addresses (Pool, PoolDataProvider, AaveOracle). Dashboard renders real numbers even when the submitted ZIP has zero compiled artifacts.
   - Multicall3 helper for batched read-only RPC calls (`0xcA11bde05977b3631167028862bE2a173976CA11`).
